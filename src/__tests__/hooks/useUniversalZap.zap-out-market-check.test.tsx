@@ -6,7 +6,7 @@ import { useAccount, usePublicClient } from "wagmi";
 
 import { useUniversalZap } from "@/hooks/useUniversalZap";
 import { fetchAnyFromErc4626ExternalVaultRoute, fetchAnyFromUCrvRoute, fetchQuote, fetchZapOutRoute } from "@/lib/enso";
-import { ROUTE_QUOTE_SHORTFALL_MESSAGE_PREFIX } from "@/lib/price-impact";
+import { ROUTE_QUOTE_SHORTFALL_MESSAGE_PREFIX, ZAP_IMPACT_TOO_HIGH_PREFIX } from "@/lib/price-impact";
 import type { EnsoToken } from "@/types/enso";
 
 vi.mock("@tanstack/react-query", async (importOriginal) => {
@@ -87,13 +87,23 @@ describe("zap-out: high-impact bundles are checked against a standalone quote", 
   });
 
   it("keeps the quote (CONFIRM still applies) when the market really is that bad", async () => {
+    // 7% impact: inside the CONFIRM band (5%) and below the hard cap (10%).
+    vi.mocked(fetchZapOutRoute).mockResolvedValue(zapOutBundle(93) as never);
+    vi.mocked(fetchQuote).mockResolvedValue({ amountOut: String(94 * 1e6), route: [] });
+
+    const { quote, error } = await runZapOut();
+    expect(error).toBeNull();
+    expect(quote!.priceImpact).toBeCloseTo(7, 6);
+    expect(vi.mocked(fetchQuote)).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses a quote at or above the hard cap even when the market agrees", async () => {
     vi.mocked(fetchZapOutRoute).mockResolvedValue(zapOutBundle(60) as never);
     vi.mocked(fetchQuote).mockResolvedValue({ amountOut: String(61 * 1e6), route: [] });
 
     const { quote, error } = await runZapOut();
-    expect(error).toBeNull();
-    expect(quote!.priceImpact).toBeCloseTo(40, 6);
-    expect(vi.mocked(fetchQuote)).toHaveBeenCalledTimes(1);
+    expect(quote).toBeFalsy();
+    expect(error?.message).toContain(ZAP_IMPACT_TOO_HIGH_PREFIX);
   });
 
   it("makes no extra Enso call when the impact is below the CONFIRM threshold", async () => {
@@ -106,12 +116,12 @@ describe("zap-out: high-impact bundles are checked against a standalone quote", 
   });
 
   it("fails open when the standalone quote errors", async () => {
-    vi.mocked(fetchZapOutRoute).mockResolvedValue(zapOutBundle(60) as never);
+    vi.mocked(fetchZapOutRoute).mockResolvedValue(zapOutBundle(93) as never);
     vi.mocked(fetchQuote).mockRejectedValue(new Error("quoter down"));
 
     const { quote, error } = await runZapOut();
     expect(error).toBeNull();
-    expect(quote!.priceImpact).toBeCloseTo(40, 6);
+    expect(quote!.priceImpact).toBeCloseTo(7, 6);
   });
 });
 
@@ -158,7 +168,7 @@ describe("outside vault → token: same check on the redeem → route leg", () =
     vi.mocked(fetchAnyFromUCrvRoute).mockResolvedValue({
       tx: { to: "0xF75584eF6673aD213a685a1B58Cc0330B8eA22Cf", data: "0x", value: "0", from: USER },
       gas: "500000",
-      amountsOut: { [CVXCRV.toLowerCase()]: (60n * 10n ** 18n).toString() },
+      amountsOut: { [CVXCRV.toLowerCase()]: (93n * 10n ** 18n).toString() }, // 7%: in the CONFIRM band
     } as never);
 
     const { result } = renderHook(

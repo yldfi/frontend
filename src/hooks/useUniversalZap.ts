@@ -57,6 +57,8 @@ import { needsPriceImpactConfirm } from "@/components/PriceImpactConfirmModal";
 import {
   annotateEnsoStepSlippage,
   assertBundleMatchesRouteEstimate,
+  assertZapQuoteVerifiable,
+  withBundleDepositAmount,
   assertBundleOutputMatchesEstimate,
   calculateCvxLegPriceImpact,
   calculateRoutePriceImpact,
@@ -322,7 +324,8 @@ export function useUniversalZap({
       // arrives (otherwise the closure captures undefined vaultCache forever).
       !!vaultCache,
     ],
-    queryFn: async (): Promise<ZapQuote | null> => {
+    // Every quote passes the impact cap and the "can't verify" check (price-impact.ts).
+    queryFn: async (): Promise<ZapQuote | null> => assertZapQuoteVerifiable(await (async (): Promise<ZapQuote | null> => {
       if (!userAddress || !inputToken || !outputToken) return null;
 
       const inputVault = getVaultByAddress(inputToken.address);
@@ -534,15 +537,18 @@ export function useUniversalZap({
                 { tokenSymbol: outputToken.symbol, action: "Receive", description: `${outputToken.symbol} shares`, protocol: "yld" },
               ],
         };
+        const bundleTargetUnderlying =
+          targetAps !== null && bundleHasOutput(bundle.amountsOut, outputToken.address)
+            ? outNum * targetAps
+            : null;
         assertBundleMatchesRouteEstimate({
           routeInfo,
           underlyingSymbol: getTokenSymbol(targetUnderlying),
-          bundleUnderlying:
-            targetAps !== null && bundleHasOutput(bundle.amountsOut, outputToken.address)
-              ? outNum * targetAps
-              : null,
+          bundleUnderlying: bundleTargetUnderlying,
           slippageBps: slippage,
         });
+        // The panel shows what the bundle deposits, not the standalone estimate.
+        const shownRouteInfo = withBundleDepositAmount(routeInfo, getTokenSymbol(targetUnderlying), bundleTargetUnderlying);
 
         return {
           inputToken,
@@ -556,7 +562,7 @@ export function useUniversalZap({
           gasEstimate: bundle.gas,
           tx: { to: bundle.tx.to, data: bundle.tx.data, value: bundle.tx.value },
           route: [],
-          routeInfo,
+          routeInfo: shownRouteInfo,
           legacyMorphoPermit: bundle.legacyMorphoPermit,
         };
       }
@@ -1016,15 +1022,18 @@ export function useUniversalZap({
           ],
         };
         const routeInfo = (bundle as { routeInfo?: RouteInfo }).routeInfo ?? fallbackRouteInfo;
+        const bundleUnderlying =
+          aps !== null && bundleHasOutput(bundle.amountsOut, outputToken.address)
+            ? outNum * aps
+            : null;
         assertBundleMatchesRouteEstimate({
           routeInfo,
           underlyingSymbol: getTokenSymbol(underlying),
-          bundleUnderlying:
-            aps !== null && bundleHasOutput(bundle.amountsOut, outputToken.address)
-              ? outNum * aps
-              : null,
+          bundleUnderlying,
           slippageBps: slippage,
         });
+        // The panel shows what the bundle deposits, not the standalone estimate.
+        const shownRouteInfo = withBundleDepositAmount(routeInfo, getTokenSymbol(underlying), bundleUnderlying);
         const priceImpact = underlyingNeedsCvxFallback
           ? calculateCvxLegPriceImpact({
               inputUsd: inUsd,
@@ -1045,7 +1054,7 @@ export function useUniversalZap({
           gasEstimate: bundle.gas,
           tx: { to: bundle.tx.to, data: bundle.tx.data, value: bundle.tx.value },
           route: [],
-          routeInfo,
+          routeInfo: shownRouteInfo,
           legacyMorphoPermit: bundle.legacyMorphoPermit,
         };
       }
@@ -1687,7 +1696,7 @@ export function useUniversalZap({
         route: route.route,
         routeInfo: buildSimpleRouteInfo(inputToken.symbol, outputToken.symbol),
       };
-    },
+    })()),
     enabled,
     staleTime: 15 * 1000,
     refetchInterval: enabled && autoRefresh ? 60 * 1000 : false,
