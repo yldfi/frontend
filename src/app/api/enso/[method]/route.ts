@@ -56,7 +56,7 @@ function getFriendlyEnsoError(message: string): string {
 }
 
 import { createSharedRateLimiter, getClientIp } from "@/lib/rate-limit";
-import { EnsoUnavailableError, isEnsoAccountRefusal, isEnsoUnavailable, markEnsoUnavailable } from "@/lib/enso";
+import { EnsoUnavailableError, ensoBudgetExhausted, ensoMethodCost, isEnsoAccountRefusal, isEnsoUnavailable, markEnsoUnavailable, spendEnsoBudget } from "@/lib/enso";
 import { ZAPS_UNAVAILABLE_CODE, ZAPS_UNAVAILABLE_MESSAGE } from "@/lib/zap-availability";
 import { CACHE_WORKER_ENSO_STATUS_PATH, getCacheWorkerFetch } from "@/lib/cache-worker";
 
@@ -103,7 +103,7 @@ export async function POST(
   // Availability check for the UI: no upstream call. Unavailable if this
   // isolate's breaker is open or the cache worker's shared probe says so.
   if (method === "status") {
-    const sharedDown = await sharedEnsoUnavailable();
+    const sharedDown = (await sharedEnsoUnavailable()) || (await ensoBudgetExhausted());
     if (sharedDown) markEnsoUnavailable();
     return NextResponse.json(
       { available: !(sharedDown || isEnsoUnavailable()) },
@@ -113,6 +113,16 @@ export async function POST(
 
   // Breaker open: answer at once, without an upstream call.
   if (isEnsoUnavailable()) {
+    return NextResponse.json(
+      { error: ZAPS_UNAVAILABLE_MESSAGE, code: ZAPS_UNAVAILABLE_CODE },
+      { status: 503, headers: { ...cors, "Retry-After": "300" } }
+    );
+  }
+
+  // Site-wide daily budget (shared D1 counter): past it, behave as unavailable.
+  if (!(await spendEnsoBudget(ensoMethodCost(method)))) {
+    markEnsoUnavailable();
+    console.error(`[Enso Proxy] ${method} refused: daily budget reached`);
     return NextResponse.json(
       { error: ZAPS_UNAVAILABLE_MESSAGE, code: ZAPS_UNAVAILABLE_CODE },
       { status: 503, headers: { ...cors, "Retry-After": "300" } }

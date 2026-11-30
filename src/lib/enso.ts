@@ -4,6 +4,7 @@
 
 export { DYNAMIC_ROUTE_UNAVAILABLE_MESSAGE } from "./enso/client";
 export { EnsoUnavailableError, isEnsoAccountRefusal, isEnsoUnavailable, markEnsoUnavailable } from "./enso/availability";
+export { ensoBudgetExhausted, ensoMethodCost, spendEnsoBudget } from "./enso/budget";
 export {
   appendDynamicRouteFloor,
   applySlippageBuffer,
