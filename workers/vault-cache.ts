@@ -359,7 +359,7 @@ interface KongResponse {
 /**
  * Fetch token price from Enso API (corrected URL format)
  */
-async function getTokenPrice(tokenAddress: string, apiKey: string | undefined): Promise<number> {
+async function getTokenPrice(tokenAddress: string, apiKey: string | undefined, logger: Logger): Promise<number> {
   if (!apiKey) return 0;
   try {
     const response = await fetchWithRetry(
@@ -371,10 +371,120 @@ async function getTokenPrice(tokenAddress: string, apiKey: string | undefined): 
       const data = (await response.json()) as { price: number };
       return data.price || 0;
     }
+    // Record why: a quota or auth refusal looks the same as a missing price otherwise.
+    const body = (await response.text().catch(() => "")).slice(0, 160);
+    logger.warn("getTokenPrice", "Enso price request refused", { token: tokenAddress, status: response.status, body });
   } catch (e) {
-    console.error(`Enso price API error for ${tokenAddress}:`, e);
+    logger.warn("getTokenPrice", "Enso price request failed", { token: tokenAddress, error: String(e) });
   }
   return 0;
+}
+
+const LAST_GOOD_KEY = "vault-data-last-good";
+const ON_DEMAND_LOCK_KEY = "vault-data-on-demand-lock";
+// On-chain price sources (free, current). Chainlink answers are 8dp; reject any
+// older than one 24 h heartbeat plus margin.
+const CVX_USD_FEED_PROXY = "0xd962fC30A72A84cE50161031391756Bf2876Af5D"; // Chainlink CVX / USD proxy
+const CRVUSD_USD_FEED = "0xEEf0C605546958c1f899b6fB336C20671f9cD49F"; // Chainlink crvUSD / USD
+const CVXCRV_CRVUSD_ORACLE = "0xD7063E7e5EbF99b55c56F231f374F97C8578653a"; // LlamaLend cvxCRV/crvUSD oracle, 18dp
+const ORACLE_PRICE = "0xa035b1fe"; // price()
+const CHAINLINK_MAX_AGE_S = 26 * 60 * 60;
+
+type PriceSource = "chain" | "defillama" | "enso";
+
+async function chainlinkUsd(feed: string, rpcUrls: string[], logger: Logger): Promise<number> {
+  const hex = await ethCall(feed, LATEST_ROUND_DATA, rpcUrls, logger);
+  if (hex.length < 2 + 64 * 5) throw new Error("short latestRoundData");
+  const answer = BigInt("0x" + hex.slice(66, 130));
+  const updatedAt = Number(BigInt("0x" + hex.slice(194, 258)));
+  if (answer <= 0n || answer >= 2n ** 255n) throw new Error("non-positive answer");
+  if (Date.now() / 1000 - updatedAt > CHAINLINK_MAX_AGE_S) throw new Error("stale answer");
+  return Number(answer) / 1e8;
+}
+
+async function cvxPriceOnChain(rpcUrls: string[], logger: Logger): Promise<number> {
+  return chainlinkUsd(CVX_USD_FEED_PROXY, rpcUrls, logger);
+}
+
+async function cvxCrvPriceOnChain(rpcUrls: string[], logger: Logger): Promise<number> {
+  const [oracleHex, crvUsd] = await Promise.all([
+    ethCall(CVXCRV_CRVUSD_ORACLE, ORACLE_PRICE, rpcUrls, logger),
+    chainlinkUsd(CRVUSD_USD_FEED, rpcUrls, logger),
+  ]);
+  const inCrvUsd = bigIntToNumber18(BigInt(oracleHex.slice(0, 66)));
+  if (!(inCrvUsd > 0)) throw new Error("non-positive oracle price");
+  return inCrvUsd * crvUsd;
+}
+
+/** Keyless DefiLlama coins API; refuses a quote older than three hours. */
+async function defillamaPrice(tokenAddress: string, logger: Logger): Promise<number> {
+  const key = `ethereum:${tokenAddress}`;
+  try {
+    const response = await fetchWithRetry(`https://coins.llama.fi/prices/current/${key}`, {}, 1);
+    if (!response.ok) {
+      logger.warn("defillamaPrice", "DefiLlama price request refused", { token: tokenAddress, status: response.status });
+      return 0;
+    }
+    const data = (await response.json()) as { coins?: Record<string, { price?: number; timestamp?: number }> };
+    const coin = data.coins?.[key] ?? Object.values(data.coins ?? {})[0];
+    if (!coin || typeof coin.price !== "number" || !(coin.price > 0)) return 0;
+    if (typeof coin.timestamp === "number" && Date.now() / 1000 - coin.timestamp > 3 * 3600) return 0;
+    return coin.price;
+  } catch (e) {
+    logger.warn("defillamaPrice", "DefiLlama price request failed", { token: tokenAddress, error: String(e) });
+    return 0;
+  }
+}
+
+/** First positive price from the sources, in order, and which one gave it. */
+async function firstPrice(
+  label: string,
+  sources: [PriceSource, () => Promise<number>][],
+  logger: Logger,
+): Promise<{ price: number; source: PriceSource | null }> {
+  for (const [source, read] of sources) {
+    try {
+      const price = await read();
+      if (Number.isFinite(price) && price > 0) return { price, source };
+    } catch (e) {
+      logger.warn("price", `${label}: ${source} unavailable`, { error: String(e) });
+    }
+  }
+  return { price: 0, source: null };
+}
+
+/** A last-good snapshot older than this is not served; the endpoint returns 503 instead. */
+const LAST_GOOD_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+
+function isServableLastGood(raw: string): boolean {
+  try {
+    const { lastUpdated } = JSON.parse(raw) as { lastUpdated?: unknown };
+    const at = typeof lastUpdated === "string" ? Date.parse(lastUpdated) : NaN;
+    return Number.isFinite(at) && Date.now() - at <= LAST_GOOD_MAX_AGE_MS;
+  } catch {
+    return false;
+  }
+}
+
+/** The last-good copy is rewritten at most this often, to keep KV writes low. */
+const LAST_GOOD_WRITE_INTERVAL_MS = 60 * 60 * 1000;
+
+/**
+ * Writes the current snapshot (24 h), then refreshes the last-good copy (no
+ * expiry) if it is missing or over an hour old. A failed last-good write is
+ * logged and does not fail the refresh.
+ */
+async function storeSnapshot(env: Env, data: { lastUpdated: string }, logger: Logger): Promise<void> {
+  const body = JSON.stringify(data);
+  await env.VAULT_CACHE.put("vault-data", body, { expirationTtl: 86400 });
+  try {
+    const existing = await env.VAULT_CACHE.get(LAST_GOOD_KEY);
+    const at = existing ? Date.parse((JSON.parse(existing) as { lastUpdated?: string }).lastUpdated ?? "") : NaN;
+    if (Number.isFinite(at) && Date.parse(data.lastUpdated) - at < LAST_GOOD_WRITE_INTERVAL_MS) return;
+    await env.VAULT_CACHE.put(LAST_GOOD_KEY, body);
+  } catch (e) {
+    logger.warn("storeSnapshot", "Last-good snapshot write failed", { error: String(e) });
+  }
 }
 
 /**
@@ -441,13 +551,21 @@ async function fetchVaultData(env: Env, logger: Logger) {
   logger.info("fetchVaultData", `Using ${rpcUrls.length} RPCs (${privateCount} private, ${publicCount} public)`);
 
   // Use allSettled so one failure doesn't kill the entire update
-  const [kongResult, yspxcvxResult, yscvxResult, cvxCrvPriceResult, pxCvxPriceResult, cvxPriceResult] = await Promise.allSettled([
+  // Prices: on-chain first, then DefiLlama, then Enso (a billed upstream, used last).
+  const [kongResult, yspxcvxResult, yscvxResult, cvxCrvPriceResult, cvxPriceResult] = await Promise.allSettled([
     fetchKongVaults(),
     getVaultData(YSPXCVX_VAULT, rpcUrls, logger),
     getVaultData(YSCVX_VAULT, rpcUrls, logger),
-    getTokenPrice(CVXCRV_TOKEN, env.ENSO_API_KEY),
-    getTokenPrice(PXCVX_TOKEN, env.ENSO_API_KEY),
-    getTokenPrice(CVX_TOKEN, env.ENSO_API_KEY),
+    firstPrice("cvxCRV", [
+      ["chain", () => cvxCrvPriceOnChain(rpcUrls, logger)],
+      ["defillama", () => defillamaPrice(CVXCRV_TOKEN, logger)],
+      ["enso", () => getTokenPrice(CVXCRV_TOKEN, env.ENSO_API_KEY, logger)],
+    ], logger),
+    firstPrice("CVX", [
+      ["chain", () => cvxPriceOnChain(rpcUrls, logger)],
+      ["defillama", () => defillamaPrice(CVX_TOKEN, logger)],
+      ["enso", () => getTokenPrice(CVX_TOKEN, env.ENSO_API_KEY, logger)],
+    ], logger),
   ]);
 
   // Kong is critical — if it fails, throw so we don't overwrite cache with empty data
@@ -465,29 +583,22 @@ async function fetchVaultData(env: Env, logger: Logger) {
   }
   const yspxcvxData = yspxcvxResult.value;
   const yscvxData = yscvxResult.value;
-  const cvxCrvPrice = cvxCrvPriceResult.status === "fulfilled"
-    ? cvxCrvPriceResult.value
-    : 0;
-  let pxCvxPrice = pxCvxPriceResult.status === "fulfilled"
-    ? pxCvxPriceResult.value
-    : 0;
-  const cvxPrice = cvxPriceResult.status === "fulfilled"
-    ? cvxPriceResult.value
-    : 0;
+  const cvxCrv = cvxCrvPriceResult.status === "fulfilled" ? cvxCrvPriceResult.value : { price: 0, source: null };
+  const cvx = cvxPriceResult.status === "fulfilled" ? cvxPriceResult.value : { price: 0, source: null };
+  const cvxCrvPrice = cvxCrv.price;
+  const cvxPrice = cvx.price;
+  const priceSources: Record<string, PriceSource | null> = { cvxCrvPrice: cvxCrv.source, cvxPrice: cvx.source };
 
-  // For pxCVX the Curve pool is the authoritative price source (it only
-  // trades on one pool). Enso's aggregator feed can lag the
-  // pool mid-rate by several percent, so we prefer the on-chain Curve rate
-  // and only use Enso as a last-resort fallback when the pool query fails.
-  if (cvxPrice > 0) {
-    const pxCvxCurvePrice = await getPxCvxPriceFromCurve(cvxPrice, rpcUrls, logger);
-    if (pxCvxCurvePrice > 0) {
-      pxCvxPrice = pxCvxCurvePrice;
-      logger.info("fetchVaultData", "pxCVX price from Curve pool (primary)", { price: pxCvxPrice });
-    } else if (pxCvxPrice > 0) {
-      logger.info("fetchVaultData", "pxCVX price from Enso fallback", { price: pxCvxPrice });
-    }
-  }
+  // pxCVX trades on one Curve pool, so its rate against CVX is the authoritative
+  // price; DefiLlama and Enso (which can lag the pool) only if that read fails.
+  const pxCvx = await firstPrice("pxCVX", [
+    ["chain", async () => (cvxPrice > 0 ? getPxCvxPriceFromCurve(cvxPrice, rpcUrls, logger) : 0)],
+    ["defillama", () => defillamaPrice(PXCVX_TOKEN, logger)],
+    ["enso", () => getTokenPrice(PXCVX_TOKEN, env.ENSO_API_KEY, logger)],
+  ], logger);
+  const pxCvxPrice = pxCvx.price;
+  priceSources.pxCvxPrice = pxCvx.source;
+  logger.info("fetchVaultData", "Prices", { cvxCrvPrice, cvxPrice, pxCvxPrice, priceSources });
 
   for (const [token, price] of Object.entries({ cvxCrvPrice, pxCvxPrice, cvxPrice })) {
     if (!Number.isFinite(price) || price <= 0) {
@@ -539,6 +650,7 @@ async function fetchVaultData(env: Env, logger: Logger) {
     cvxCrvPrice,
     cvxPrice,
     pxCvxPrice,
+    priceSources,
     lastUpdated: new Date().toISOString(),
   };
 }
@@ -823,9 +935,7 @@ export default {
     }
     try {
       const data = await fetchVaultData(env, logger);
-      await env.VAULT_CACHE.put("vault-data", JSON.stringify(data), {
-        expirationTtl: 86400, // 24h TTL — stale data beats 503
-      });
+      await storeSnapshot(env, data, logger);
       logger.info("scheduled", "Vault data cached", { lastUpdated: data.lastUpdated });
 
       // Retain the legacy yspxCVX sampler; tracked history runs on HISTORY_CRON.
@@ -884,28 +994,44 @@ export default {
         });
       }
 
-      // Fallback: fetch fresh data if cache is empty
+      // Cache empty: fetch on demand, at most once a minute across requests
+      // (each attempt makes paid upstream calls), else serve the last good snapshot.
       const logger = new Logger();
       try {
-        const data = await fetchVaultData(env, logger);
-        await env.VAULT_CACHE.put("vault-data", JSON.stringify(data), {
-          expirationTtl: 86400,
-        });
-        ctx.waitUntil(logger.flush(env.LOGS));
-        return new Response(JSON.stringify(data), {
-          headers: {
-            "Content-Type": "application/json",
-            "Cache-Control": "public, max-age=60",
-            "Access-Control-Allow-Origin": "*",
-          },
-        });
-      } catch (error) {
-        logger.error("fetch", "Failed to fetch vault data on demand", { error: String(error) });
-        ctx.waitUntil(logger.flush(env.LOGS));
+        if (!(await env.VAULT_CACHE.get(ON_DEMAND_LOCK_KEY))) {
+          await env.VAULT_CACHE.put(ON_DEMAND_LOCK_KEY, "1", { expirationTtl: 60 });
+          try {
+            const data = await fetchVaultData(env, logger);
+            await storeSnapshot(env, data, logger);
+            return new Response(JSON.stringify(data), {
+              headers: {
+                "Content-Type": "application/json",
+                "Cache-Control": "public, max-age=60",
+                "Access-Control-Allow-Origin": "*",
+              },
+            });
+          } catch (error) {
+            logger.error("fetch", "Failed to fetch vault data on demand", { error: String(error) });
+          }
+        }
+        const lastGood = await env.VAULT_CACHE.get(LAST_GOOD_KEY);
+        if (lastGood && isServableLastGood(lastGood)) {
+          logger.warn("fetch", "Serving the last good snapshot; current one unavailable");
+          return new Response(lastGood, {
+            headers: {
+              "Content-Type": "application/json",
+              "Cache-Control": "public, max-age=60",
+              "Access-Control-Allow-Origin": "*",
+              "x-yld-snapshot": "stale",
+            },
+          });
+        }
         return new Response(JSON.stringify({ error: "Failed to fetch vault data" }), {
           status: 503,
           headers: { "Content-Type": "application/json" },
         });
+      } finally {
+        ctx.waitUntil(logger.flush(env.LOGS));
       }
     }
 
@@ -921,9 +1047,7 @@ export default {
       const logger = new Logger();
       try {
         const data = await fetchVaultData(env, logger);
-        await env.VAULT_CACHE.put("vault-data", JSON.stringify(data), {
-          expirationTtl: 86400,
-        });
+        await storeSnapshot(env, data, logger);
         return new Response(JSON.stringify(data), {
           headers: { "Content-Type": "application/json" },
         });
