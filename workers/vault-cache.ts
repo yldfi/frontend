@@ -1,5 +1,6 @@
 // Cloudflare Worker for caching vault data
 // Runs on a cron schedule to fetch vault data from Kong/Yearn API
+import { notifyTelegram, type TelegramAlertEnv } from "./telegram-alert";
 import { timingSafeEqual } from "./timing-safe-equal";
 import { historyResponse, isHistoryKey, maintainHistory } from "./vault-history";
 
@@ -96,8 +97,10 @@ function bigIntToNumber18(value: bigint): number {
   return Number(intPart) + Number(fracPart) / 1e18;
 }
 
-interface Env extends CacheWorkerEnv {
+interface Env extends CacheWorkerEnv, TelegramAlertEnv {
   REFRESH_SECRET?: string;
+  /** Must match the site's value (default 15000); used only for the budget alert. */
+  ENSO_DAILY_CREDIT_BUDGET?: string;
   ALCHEMY_RPC_URL?: string;
   INFURA_RPC_URL?: string;
   ENSO_API_KEY?: string;
@@ -499,6 +502,42 @@ async function probeEnso(env: Env, logger: Logger): Promise<void> {
   if (available === null) return;
   await env.VAULT_CACHE.put(ENSO_STATUS_KEY, JSON.stringify({ available, checkedAt: new Date().toISOString() }));
   if (!available) logger.warn("probeEnso", "Enso refusing requests; zaps reported unavailable");
+
+  // Alert on a change (and on a first reading that is already "refused").
+  let wasAvailable: boolean | null = null;
+  try {
+    wasAvailable = previous ? Boolean((JSON.parse(previous) as { available?: unknown }).available) : null;
+  } catch { /* treat as unknown */ }
+  if (wasAvailable !== available && !(wasAvailable === null && available)) {
+    await notifyTelegram(env, available
+      ? "yld: Enso is answering again; zaps are available."
+      : "yld: Enso is refusing our requests; zaps show the unavailable panel. Deposits and withdrawals are unaffected.");
+  }
+}
+
+const BUDGET_ALERT_KEY = "enso-budget-alerted";
+
+/**
+ * Once per UTC day, alert when the site's Enso budget (counted by the site in
+ * the shared LOGS D1 table enso_budget) has been reached. Quietly does nothing
+ * if the table does not exist yet.
+ */
+async function checkSiteEnsoBudget(env: Env, logger: Logger): Promise<void> {
+  const day = new Date().toISOString().slice(0, 10);
+  if ((await env.VAULT_CACHE.get(BUDGET_ALERT_KEY)) === day) return;
+  const raw = Number(env.ENSO_DAILY_CREDIT_BUDGET?.trim());
+  const budget = Number.isFinite(raw) && raw > 0 ? raw : 15_000;
+  let credits = 0;
+  try {
+    const row = await env.LOGS.prepare("SELECT credits FROM enso_budget WHERE day = ?1").bind(day).first<{ credits: number }>();
+    credits = Number(row?.credits ?? 0);
+  } catch {
+    return;
+  }
+  if (credits < budget) return;
+  await env.VAULT_CACHE.put(BUDGET_ALERT_KEY, day, { expirationTtl: 2 * 86400 });
+  logger.warn("checkSiteEnsoBudget", "Site Enso daily budget reached", { credits, budget });
+  await notifyTelegram(env, `yld: the site's daily Enso budget is used up (${credits} of ${budget}); zaps show the unavailable panel until 00:00 UTC.`);
 }
 
 /** The last-good copy is rewritten at most this often, to keep KV writes low. */
@@ -970,6 +1009,7 @@ export default {
     }
     try {
       await probeEnso(env, logger);
+      await checkSiteEnsoBudget(env, logger);
     } catch (e) {
       logger.warn("scheduled", "Enso probe failed (non-fatal)", { error: String(e) });
     }
