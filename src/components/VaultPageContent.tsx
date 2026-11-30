@@ -3,6 +3,7 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import Link from "next/link";
 import { notFound, useRouter } from "next/navigation";
+import { staleSnapshotLabel } from "@/lib/snapshot-age";
 import { useAccount, useBalance, useBlockNumber, useGasPrice, usePublicClient } from "wagmi";
 import { parseUnits, formatUnits, maxUint256 } from "viem";
 import { useConnectModal } from "@rainbow-me/rainbowkit";
@@ -663,6 +664,8 @@ export function VaultPageContent({ id }: { id: string }) {
   // index (yscvx) or whose Kong tvl.close is missing (would otherwise be $0/—)
   const cachedTvlUsd = vault ? (vaultCache as Record<string, { tvlUsd?: number }> | undefined)?.[vault.id]?.tvlUsd : undefined;
   const displayTvlFormatted = yearnVault?.tvlFormatted ?? (cachedTvlUsd ? formatUsd(cachedTvlUsd) : "—");
+  // When TVL comes from the cache and the cache could not refresh, say how old it is.
+  const tvlStaleLabel = !yearnVault?.tvlFormatted && cachedTvlUsd ? staleSnapshotLabel(vaultCache?.lastUpdated) : null;
 
   // Get the correct underlying price based on vault's asset. No catch-all
   // default — an asset symbol with no case here should read as $0 (visibly
@@ -1542,6 +1545,9 @@ export function VaultPageContent({ id }: { id: string }) {
                   <p className="mono xl:text-2xl text-xl font-medium">
                     {yearnLoading ? "..." : displayTvlFormatted}
                   </p>
+                  {tvlStaleLabel && (
+                    <p className="mt-1 text-xs text-[var(--muted-foreground)]">{tvlStaleLabel}</p>
+                  )}
                 </div>
 
                 <div className="bg-[var(--background)]/80 backdrop-blur-sm border border-[var(--border)] rounded-xl p-4 flex flex-col justify-between group hover:border-[var(--muted-foreground)]/30 transition-colors">

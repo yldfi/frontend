@@ -11,6 +11,10 @@ const { build } = wranglerRequire('esbuild');
 const { Miniflare, convertV4MiniflareOptions, Response: MFResponse } = wranglerRequire('miniflare');
 const fixture = JSON.parse(readFileSync(path.join(__dirname, 'fixtures/vault-cache-snapshot.json')));
 let mode = 'healthy';
+const CVX_FEED = '0xd962fC30A72A84cE50161031391756Bf2876Af5D';
+const CRVUSD_FEED = '0xEEf0C605546958c1f899b6fB336C20671f9cD49F';
+const CVXCRV_ORACLE = '0xD7063E7e5EbF99b55c56F231f374F97C8578653a';
+const CVXCRV = '0x62B9c7356A2Dc64a1969e19C23e4f579F9810Aa7';
 const vaults = Object.values(fixture).filter(v => v && typeof v === 'object' && v.address);
 function response(value, status = 200) { return new MFResponse(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } }); }
 async function outbound(req) {
@@ -28,11 +32,23 @@ async function outbound(req) {
     return response({ data });
   }
   if (url.hostname === 'api.enso.finance') return response({ price: mode === 'missing-price' ? 0 : fixture.cvxPrice });
+  if (url.hostname === 'coins.llama.fi') {
+    if (mode === 'missing-price') return response({ coins: {} });
+    const key = decodeURIComponent(url.pathname.split('/').pop());
+    const price = key.toLowerCase().endsWith(CVXCRV.toLowerCase()) ? fixture.cvxCrvPrice : fixture.cvxPrice;
+    return response({ coins: { [key]: { price, timestamp: Math.floor(Date.now() / 1000) } } });
+  }
   if (url.hostname !== 'fixture.invalid') throw new Error(`Unexpected outbound: ${url.hostname}`);
   const body = await req.json();
   if (body.method === 'eth_blockNumber') return response({ result: '0x18c0000' });
   assert.equal(body.method, 'eth_call');
   const { to, data } = body.params[0];
+  const chainDown = mode === 'missing-price' || mode === 'chain-down';
+  const word = n => BigInt(n).toString(16).padStart(64, '0');
+  const round = answer => '0x' + word(1) + word(answer) + word(0) + word(Math.floor(Date.now() / 1000)) + word(1);
+  if (to.toLowerCase() === CVX_FEED.toLowerCase() && data === '0xfeaf968c') return chainDown ? response({ error: { code: 3, message: 'execution reverted' } }) : response({ result: round(Math.round(fixture.cvxPrice * 1e8)) });
+  if (to.toLowerCase() === CRVUSD_FEED.toLowerCase() && data === '0xfeaf968c') return chainDown ? response({ error: { code: 3, message: 'execution reverted' } }) : response({ result: round(1e8) });
+  if (to.toLowerCase() === CVXCRV_ORACLE.toLowerCase() && data === '0xa035b1fe') return chainDown ? response({ error: { code: 3, message: 'execution reverted' } }) : response({ result: '0x' + word(BigInt(Math.round(fixture.cvxCrvPrice * 1e6)) * 10n ** 12n) });
   const v = vaults.find(v => v.address.toLowerCase() === to.toLowerCase());
   if (!v) return response({ result: '0xde0b6b3a7640000' }); // Curve probe output: 1 token.
   if (mode === 'rpc-error' && to.toLowerCase() === fixture.yscvx.address.toLowerCase()) return response({ error: { code: -32000, message: 'Read unavailable' } });
@@ -54,6 +70,9 @@ async function outbound(req) {
     let r = await refresh(); assert.equal(r.status, 200); const healthy = await r.json();
     assert.equal(healthy.yscvx.totalAssets, fixture.yscvx.totalAssets);
     assert.equal(healthy.yscvx.apy, 0);
+    assert.deepEqual(healthy.priceSources, { cvxCrvPrice: 'chain', cvxPrice: 'chain', pxCvxPrice: 'chain' });
+    assert(Math.abs(healthy.cvxPrice - fixture.cvxPrice) < 1e-6 && Math.abs(healthy.cvxCrvPrice - fixture.cvxCrvPrice) < 1e-5);
+    console.log('PASS prices come from chain first');
     const seeded = JSON.stringify({ ...healthy, lastUpdated: '2026-09-13T00:00:00.000Z' });
     for (const failure of ['rpc-error', 'invalid-pps', 'kong-error', 'kong-null', 'invalid-tvl', 'missing-price']) {
       await env.VAULT_CACHE.put('vault-data', seeded); mode = failure;
@@ -66,7 +85,25 @@ async function outbound(req) {
     mode = 'rpc-error'; await (await mf.getWorker()).scheduled({ cron: '*/5 * * * *' });
     assert.equal(await env.VAULT_CACHE.get('vault-data'), seeded);
     console.log('PASS scheduled refresh failure preserves snapshot');
-    await env.VAULT_CACHE.delete('vault-data'); r = await mf.dispatchFetch('http://localhost/api/vaults'); assert.equal(r.status, 503);
+    mode = 'chain-down'; r = await refresh(); assert.equal(r.status, 200); const viaLlama = await r.json();
+    assert.equal(viaLlama.priceSources.cvxPrice, 'defillama'); assert.equal(viaLlama.priceSources.cvxCrvPrice, 'defillama');
+    assert.equal(viaLlama.cvxPrice, fixture.cvxPrice);
+    console.log('PASS DefiLlama stands in when the chain read fails');
+    const fallback = viaLlama;
+    // Current snapshot gone and refresh failing: serve the last good copy, marked stale.
+    mode = 'rpc-error'; await env.VAULT_CACHE.delete('vault-data');
+    r = await mf.dispatchFetch('http://localhost/api/vaults'); assert.equal(r.status, 200);
+    const storedLastGood = JSON.parse(await env.VAULT_CACHE.get('vault-data-last-good'));
+    assert.equal(storedLastGood.lastUpdated, healthy.lastUpdated); // rewritten at most hourly
+    assert.equal(r.headers.get('x-yld-snapshot'), 'stale'); assert.equal((await r.json()).lastUpdated, storedLastGood.lastUpdated);
+    assert(await env.VAULT_CACHE.get('vault-data-on-demand-lock'));
+    console.log('PASS empty cache serves the last good snapshot');
+    await env.VAULT_CACHE.delete('vault-data-on-demand-lock');
+    await env.VAULT_CACHE.put('vault-data-last-good', JSON.stringify({ ...fallback, lastUpdated: new Date(Date.now() - 8 * 86400_000).toISOString() }));
+    r = await mf.dispatchFetch('http://localhost/api/vaults'); assert.equal(r.status, 503);
+    console.log('PASS last good snapshot older than 7 days is not served');
+    await env.VAULT_CACHE.delete('vault-data-last-good');
+    r = await mf.dispatchFetch('http://localhost/api/vaults'); assert.equal(r.status, 503);
     console.log('PASS cold failure is unavailable, never zero');
     mode = 'zero-assets'; r = await refresh(); assert.equal(r.status, 200); const zero = await r.json(); assert.equal(zero.yscvx.totalAssets, '0'); assert.equal(zero.yscvx.tvlUsd, 0);
     console.log('PASS verified zero balance accepted');
@@ -75,6 +112,8 @@ async function outbound(req) {
     mode = 'healthy'; r = await refresh(); assert.equal(r.status, 200);
     const entry = (await env.VAULT_CACHE.list()).keys.find(k => k.name === 'vault-data');
     assert(entry.expiration - Math.floor(Date.now()/1000) > 86000);
+    const lastGoodEntry = (await env.VAULT_CACHE.list()).keys.find(k => k.name === 'vault-data-last-good');
+    assert(lastGoodEntry && !lastGoodEntry.expiration);
     console.log('PASS recovery and 24-hour retention');
     r = await mf.dispatchFetch('http://localhost/api/logs'); assert.equal(r.status, 401);
     r = await mf.dispatchFetch('http://localhost/api/logs', { headers: { 'x-refresh-secret': 'wrong' } }); assert.equal(r.status, 401);
