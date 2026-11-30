@@ -8,3 +8,9 @@ REFRESH_SECRET=
 # RPC and before the public RPC list.
 # ALCHEMY_RPC_URL=
 # INFURA_RPC_URL=
+
+# Optional: Telegram alerts when Enso refuses requests or the site's daily Enso
+# budget is used up. Both must be set; ask the maintainer for values.
+# TELEGRAM_BOT_TOKEN=
+# TELEGRAM_CHAT_ID=
+# ENSO_DAILY_CREDIT_BUDGET=15000

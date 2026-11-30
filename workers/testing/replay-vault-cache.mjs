@@ -11,6 +11,7 @@ const { build } = wranglerRequire('esbuild');
 const { Miniflare, convertV4MiniflareOptions, Response: MFResponse } = wranglerRequire('miniflare');
 const fixture = JSON.parse(readFileSync(path.join(__dirname, 'fixtures/vault-cache-snapshot.json')));
 let mode = 'healthy';
+const telegram = [];
 const CVX_FEED = '0xd962fC30A72A84cE50161031391756Bf2876Af5D';
 const CRVUSD_FEED = '0xEEf0C605546958c1f899b6fB336C20671f9cD49F';
 const CVXCRV_ORACLE = '0xD7063E7e5EbF99b55c56F231f374F97C8578653a';
@@ -31,7 +32,11 @@ async function outbound(req) {
     if (mode === 'invalid-tvl') data.yscvxcrv.tvl.close = -1;
     return response({ data });
   }
-  if (url.hostname === 'api.enso.finance') return response({ price: mode === 'missing-price' ? 0 : fixture.cvxPrice });
+  if (url.hostname === 'api.telegram.org') { telegram.push((await req.json()).text); return response({ ok: true }); }
+  if (url.hostname === 'api.enso.finance') {
+    if (mode === 'enso-quota') return response({ statusCode: 429, error: 'monthly_credit_quota_exceeded' }, 429);
+    return response({ price: mode === 'missing-price' ? 0 : fixture.cvxPrice });
+  }
   if (url.hostname === 'coins.llama.fi') {
     if (mode === 'missing-price') return response({ coins: {} });
     const key = decodeURIComponent(url.pathname.split('/').pop());
@@ -62,7 +67,7 @@ async function outbound(req) {
   const bundle = await build({ entryPoints: ['workers/vault-cache.ts'], bundle: true, write: false, format: 'esm', platform: 'browser', target: 'es2022' });
   const mf = new Miniflare(convertV4MiniflareOptions({ modules: true, script: bundle.outputFiles[0].text, compatibilityDate: '2026-09-02', host: '127.0.0.1',
     kvNamespaces: ['VAULT_CACHE'], d1Databases: ['LOGS'], r2Buckets: ['HISTORY'], persist: mkdtempSync(path.join(tmpdir(), 'yld-cache-replay-')),
-    bindings: { RPC_URL: 'https://fixture.invalid', ENSO_API_KEY: 'local-fixture', REFRESH_SECRET: 'local-fixture' }, outboundService: outbound }));
+    bindings: { RPC_URL: 'https://fixture.invalid', ENSO_API_KEY: 'local-fixture', REFRESH_SECRET: 'local-fixture', TELEGRAM_BOT_TOKEN: 'fixture', TELEGRAM_CHAT_ID: 'fixture', ENSO_DAILY_CREDIT_BUDGET: '100' }, outboundService: outbound }));
   try {
     const env = await mf.getBindings();
     await env.LOGS.exec('CREATE TABLE logs (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT, level TEXT, source TEXT, message TEXT, meta TEXT)');
@@ -126,6 +131,27 @@ async function outbound(req) {
     assert.equal(JSON.parse(await env.VAULT_CACHE.get('enso-status')).available, true);
     r = await mf.dispatchFetch('http://localhost/api/enso-status'); assert.equal((await r.json()).available, true);
     console.log('PASS cron records shared Enso availability');
+    assert.equal(telegram.length, 0); // first reading 'available': no alert
+    // Enso starts refusing: one alert on the change, none on the next unchanged reading.
+    const stale = new Date(Date.now() - 20 * 60_000).toISOString();
+    await env.VAULT_CACHE.put('enso-status', JSON.stringify({ available: true, checkedAt: stale }));
+    mode = 'enso-quota'; await (await mf.getWorker()).scheduled({ cron: '*/5 * * * *' });
+    assert.equal(JSON.parse(await env.VAULT_CACHE.get('enso-status')).available, false);
+    assert.equal(telegram.length, 1); assert.match(telegram[0], /refusing/);
+    await env.VAULT_CACHE.put('enso-status', JSON.stringify({ available: false, checkedAt: stale }));
+    await (await mf.getWorker()).scheduled({ cron: '*/5 * * * *' });
+    assert.equal(telegram.length, 1);
+    console.log('PASS Enso refusal alerts once on the change');
+    // Site budget reached: one alert per day.
+    await env.LOGS.exec('CREATE TABLE IF NOT EXISTS enso_budget (day TEXT PRIMARY KEY, credits INTEGER NOT NULL)');
+    await env.LOGS.prepare('INSERT INTO enso_budget (day, credits) VALUES (?1, ?2)').bind(new Date().toISOString().slice(0, 10), 150).run();
+    mode = 'healthy';
+    await (await mf.getWorker()).scheduled({ cron: '*/5 * * * *' });
+    await (await mf.getWorker()).scheduled({ cron: '*/5 * * * *' });
+    const budgetAlerts = telegram.filter(t => /budget/.test(t));
+    assert.equal(budgetAlerts.length, 1); assert.match(budgetAlerts[0], /150 of 100/);
+    assert(!telegram.some(t => /local-fixture|fixture\.invalid/.test(t)));
+    console.log('PASS budget alert once per day, no secrets in messages');
     console.log('PASS healthy scheduled refresh and R2 history sampling');
   } finally { await mf.dispose(); }
 })().catch(e => { console.error(e); process.exitCode = 1; });
