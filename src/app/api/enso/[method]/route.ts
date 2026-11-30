@@ -56,7 +56,7 @@ function getFriendlyEnsoError(message: string): string {
 }
 
 import { createSharedRateLimiter, getClientIp } from "@/lib/rate-limit";
-import { EnsoUnavailableError, isEnsoAccountRefusal, isEnsoUnavailable, markEnsoUnavailable } from "@/lib/enso";
+import { EnsoUnavailableError, ensoBudgetExhausted, ensoMethodCost, isEnsoAccountRefusal, isEnsoUnavailable, markEnsoUnavailable, spendEnsoBudget } from "@/lib/enso";
 import { ZAPS_UNAVAILABLE_CODE, ZAPS_UNAVAILABLE_MESSAGE } from "@/lib/zap-availability";
 import { CACHE_WORKER_ENSO_STATUS_PATH, getCacheWorkerFetch } from "@/lib/cache-worker";
 
@@ -64,6 +64,19 @@ const isRateLimited = createSharedRateLimiter("RL_ENSO", 120);
 
 export async function OPTIONS(request: NextRequest) {
   return new NextResponse(null, { status: 204, headers: getCorsHeaders(request) });
+}
+
+/**
+ * Site-wide daily budget (shared D1 counter), charged right before an upstream
+ * Enso call, after validation: unknown or retired methods, bad input and cache
+ * hits cost nothing. Past the budget, throws EnsoUnavailableError (the catch
+ * below answers with the neutral 503) and opens this isolate's breaker.
+ */
+async function chargeEnsoBudget(method: string): Promise<void> {
+  if (await spendEnsoBudget(ensoMethodCost(method))) return;
+  markEnsoUnavailable();
+  console.error(`[Enso Proxy] ${method} refused: daily budget reached`);
+  throw new EnsoUnavailableError();
 }
 
 /** The cache worker's probe result, if it says unavailable and is under 45 minutes old. Fails open. */
@@ -103,7 +116,7 @@ export async function POST(
   // Availability check for the UI: no upstream call. Unavailable if this
   // isolate's breaker is open or the cache worker's shared probe says so.
   if (method === "status") {
-    const sharedDown = await sharedEnsoUnavailable();
+    const sharedDown = (await sharedEnsoUnavailable()) || (await ensoBudgetExhausted());
     if (sharedDown) markEnsoUnavailable();
     return NextResponse.json(
       { available: !(sharedDown || isEnsoUnavailable()) },
@@ -140,6 +153,7 @@ export async function POST(
     switch (method) {
       case "intent": {
         assertValidEnsoIntentRequest(body);
+        await chargeEnsoBudget(method);
         const intentStartedAt = Date.now();
         const respond = (response: EnsoIntentResponse) => {
           const protectedResponse = protectEnsoIntentResponse(body, response);
@@ -518,6 +532,7 @@ export async function POST(
         if (ignoreAggregators !== undefined && !(Array.isArray(ignoreAggregators) && ignoreAggregators.every((a) => typeof a === "string"))) {
           failValidation("ignoreAggregators must be an array of strings");
         }
+        await chargeEnsoBudget(method);
         const quoteData = await ensoClient.getQuoteData({
           chainId: CHAIN_ID,
           fromAddress: body.fromAddress,
@@ -560,6 +575,7 @@ export async function POST(
         if (body.includeMetadata !== undefined && typeof body.includeMetadata !== "boolean") {
           failValidation("includeMetadata must be a boolean");
         }
+        await chargeEnsoBudget(method);
         const tokenData = await ensoClient.getTokenData({
           chainId: CHAIN_ID,
           type: body.type as "base" | "defi" | undefined,
@@ -589,6 +605,7 @@ export async function POST(
         }
         // Batched: one Enso GET with hundreds of addresses fails with HTTP 431.
         // dedupeEnsoPrices collapses concurrent identical requests onto one fan-out.
+        await chargeEnsoBudget(method);
         const priceData = await dedupeEnsoPrices(cacheKey, cacheIdentity, async () => {
           const data = await fetchPricesInBatches(addresses, (batch) =>
             ensoClient.getMultiplePriceData({ chainId: CHAIN_ID, addresses: batch as `0x${string}`[] }),
@@ -603,6 +620,7 @@ export async function POST(
 
       case "balances": {
         assertAddress(body.eoaAddress, "eoaAddress");
+        await chargeEnsoBudget(method);
         const balances = await ensoClient.getBalances({
           chainId: CHAIN_ID,
           eoaAddress: body.eoaAddress,
