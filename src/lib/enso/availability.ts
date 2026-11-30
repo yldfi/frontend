@@ -17,15 +17,24 @@ export class EnsoUnavailableError extends Error {
   }
 }
 
-/** Account-level refusal: a quota-exceeded body on a 429, or 401/403 from the upstream. */
+/**
+ * Account-level refusal, from the upstream's structured error only (the SDK's
+ * error carries statusCode and responseData): a 429 whose body code is the
+ * quota code, or 401 (key rejected). A 403 is not counted: it may depend on
+ * the request. Free-text messages are never matched: some of our own
+ * errors echo request input, which would let any caller open the breaker.
+ */
 export function isEnsoAccountRefusal(error: unknown): boolean {
-  if (!error || typeof error !== "object") return false;
-  const err = error as { statusCode?: number; responseData?: unknown; message?: unknown };
-  if (err.statusCode === 401 || err.statusCode === 403) return true;
-  const body = err.responseData as { error?: unknown } | string | undefined;
-  const code = typeof body === "object" && body !== null ? body.error : body;
-  const text = `${typeof code === "string" ? code : ""} ${typeof err.message === "string" ? err.message : ""}`;
-  return /quota_exceeded|quota exceeded/i.test(text);
+  if (!error || typeof error !== "object" || !("responseData" in error)) return false;
+  const err = error as { statusCode?: unknown; responseData?: unknown };
+  if (err.statusCode === 401) return true;
+  const body = err.responseData;
+  return (
+    err.statusCode === 429 &&
+    typeof body === "object" &&
+    body !== null &&
+    (body as { error?: unknown }).error === "monthly_credit_quota_exceeded"
+  );
 }
 
 export function markEnsoUnavailable(now: number = Date.now()): void {
