@@ -21,6 +21,7 @@ import Image from "next/image";
 import { cn } from "@/lib/utils";
 import { PriceImpactConfirmModal } from "@/components/PriceImpactConfirmModal";
 import { parseQuoteError } from "@/lib/quote-errors";
+import { ZAP_IMPACT_TOO_HIGH_PREFIX, ZAP_UNVERIFIED_QUOTE_PREFIX } from "@/lib/price-impact";
 import { isZapsUnavailableError } from "@/lib/zap-availability";
 import { zapFallbackPlan } from "@/lib/zap-fallback";
 import { ZapFallbackPanel } from "@/components/ZapFallbackPanel";
@@ -2417,6 +2418,10 @@ export function VaultPageContent({ id }: { id: string }) {
                             "Enter amount"
                           ) : hasZapInsufficientBalance ? (
                             "Insufficient balance"
+                          ) : zapNoRoute && zapQuoteError?.message.startsWith(ZAP_IMPACT_TOO_HIGH_PREFIX) ? (
+                            "Price impact too high"
+                          ) : zapNoRoute && zapQuoteError?.message.startsWith(ZAP_UNVERIFIED_QUOTE_PREFIX) ? (
+                            "Can't verify price"
                           ) : zapNoRoute && zapQuoteError?.message.toLowerCase().includes("temporarily unavailable") ? (
                             "Route temporarily unavailable"
                           ) : zapNoRoute || !zapQuote ? (

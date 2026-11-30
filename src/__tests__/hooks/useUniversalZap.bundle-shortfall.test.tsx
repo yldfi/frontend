@@ -5,7 +5,7 @@ import type { ReactNode } from "react";
 import { useAccount, usePublicClient } from "wagmi";
 
 import { useUniversalZap } from "@/hooks/useUniversalZap";
-import { fetchExternalVaultZapInRoute, fetchVaultToVaultRoute } from "@/lib/enso";
+import { fetchExternalVaultZapInRoute, fetchTokenPrices, fetchVaultToVaultRoute } from "@/lib/enso";
 import { ROUTE_QUOTE_SHORTFALL_MESSAGE_PREFIX } from "@/lib/price-impact";
 import type { EnsoToken } from "@/types/enso";
 
@@ -127,6 +127,16 @@ describe("yld vault → yld vault zap: bundle shortfall guard", () => {
         functionName === "convertToAssets" ? BigInt(Math.round(PPS * 1e18)) : 0n,
       ),
     } as unknown as ReturnType<typeof usePublicClient>);
+  });
+
+  // Realistic relative prices for this pair (all-$1 mocks read as a ~91% loss,
+  // which the impact cap would refuse): 1,137.65 cvxCRV ~ 100 CVX.
+  beforeEach(() => {
+    vi.mocked(fetchTokenPrices).mockImplementation((async (addresses: string[]) =>
+      addresses.map((address) => ({
+        address,
+        price: address.toLowerCase() === "0x62b9c7356a2dc64a1969e19c23e4f579f9810aa7" ? 0.0879 : 1,
+      }))) as never);
   });
 
   function vaultBundle(shares: string, depositEstimate: string) {

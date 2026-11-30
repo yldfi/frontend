@@ -125,7 +125,9 @@ test.describe("Zap In quotes (test wallet)", () => {
     page.locator('input[type="number"], input[inputmode="decimal"]').first();
 
   test("should debounce input and request one quote", async ({ page }) => {
-    await amountInput(page).pressSequentially("123", { delay: 50 });
+    // Three keystrokes settling on 1 ETH: the mock's fixed output is only a plausible
+    // quote for about 1 ETH (larger amounts read as a loss above the impact cap).
+    await amountInput(page).pressSequentially("1.0", { delay: 50 });
 
     // The mock quotes a fixed output, so its arrival means the debounced request has resolved
     await expect(page.getByText("15214.8461").first()).toBeVisible({ timeout: 10000 });

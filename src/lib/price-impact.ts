@@ -256,3 +256,55 @@ export function aboveMarketWarning(priceImpact: number | null | undefined): stri
   if (!isQuoteAboveMarket(priceImpact)) return null;
   return `This quote is ${Math.abs(priceImpact!).toFixed(1)}% above market and will likely fail on-chain (gas is still spent). Try again or change the amount.`;
 }
+
+/**
+ * Zaps are refused outright at or above this price impact (no CONFIRM
+ * override). Between PRICE_IMPACT_CONFIRM_THRESHOLD (5%) and this, the user
+ * must type CONFIRM. Higher than yearn's 5% hard cap because some of our
+ * vaults hold illiquid assets (pxCVX) where 5-10% can be genuine at size.
+ */
+export const ZAP_IMPACT_HARD_CAP_PCT = 10;
+export const ZAP_IMPACT_TOO_HIGH_PREFIX = "Price impact too high";
+export const ZAP_UNVERIFIED_QUOTE_PREFIX = "Can't verify this quote";
+
+/**
+ * Refuses a zap quote that is either above the hard cap, or that swaps value
+ * (a route with a value-changing step) while its price impact can't be
+ * computed (a USD price is unknown), so nothing independent has checked it.
+ * Routes with no swap (a plain deposit or redeem) have no impact by design.
+ */
+export function assertZapQuoteVerifiable<T extends { priceImpact: number | null; routeInfo?: RouteInfo | null }>(
+  quote: T | null,
+): T | null {
+  if (!quote) return quote;
+  const impact = quote.priceImpact;
+  if (impact !== null && Number.isFinite(impact) && impact >= ZAP_IMPACT_HARD_CAP_PCT) {
+    throw new Error(
+      `${ZAP_IMPACT_TOO_HIGH_PREFIX}: about ${impact.toFixed(1)}% of the value would be lost (limit ${ZAP_IMPACT_HARD_CAP_PCT}%). ` +
+        "Try a smaller amount, or swap to the vault's asset first and deposit it.",
+    );
+  }
+  if ((impact === null || !Number.isFinite(impact)) && routeHasSwap(quote.routeInfo)) {
+    throw new Error(
+      `${ZAP_UNVERIFIED_QUOTE_PREFIX}: the value of what you would receive can't be checked right now. ` +
+        "Try again shortly, or deposit the vault's asset directly.",
+    );
+  }
+  return quote;
+}
+
+/**
+ * Sets the route panel's Deposit step to the amount the executed bundle
+ * deposits (when known), so the panel matches what will happen instead of a
+ * standalone estimate. Call after the estimate check has used the original.
+ */
+export function withBundleDepositAmount(routeInfo: RouteInfo, underlyingSymbol: string, bundleUnderlying: number | null): RouteInfo {
+  if (bundleUnderlying === null || !Number.isFinite(bundleUnderlying)) return routeInfo;
+  let replaced = false;
+  const steps = routeInfo.steps.map((step) => {
+    if (replaced || step.action !== "Deposit" || step.tokenSymbol !== underlyingSymbol) return step;
+    replaced = true;
+    return { ...step, amount: bundleUnderlying.toFixed(4) };
+  });
+  return replaced ? { ...routeInfo, steps } : routeInfo;
+}

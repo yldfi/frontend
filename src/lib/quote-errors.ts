@@ -1,4 +1,4 @@
-import { ROUTE_QUOTE_SHORTFALL_MESSAGE_PREFIX } from "@/lib/price-impact";
+import { ROUTE_QUOTE_SHORTFALL_MESSAGE_PREFIX, ZAP_IMPACT_TOO_HIGH_PREFIX, ZAP_UNVERIFIED_QUOTE_PREFIX } from "@/lib/price-impact";
 import { DYNAMIC_ROUTE_UNAVAILABLE_MESSAGE } from "@/lib/enso";
 import { ZAPS_UNAVAILABLE_MESSAGE, isZapsUnavailableError } from "@/lib/zap-availability";
 
@@ -26,8 +26,13 @@ export function parseQuoteError(error: Error | null | undefined): string {
   if (msg.startsWith(DYNAMIC_ROUTE_UNAVAILABLE_MESSAGE)) {
     return "Enso can't route this swap right now. It usually recovers within a minute; the quote retries automatically.";
   }
-  // Bundle quote far below the route's standalone estimate (price-impact.ts)
-  if (msg.startsWith(ROUTE_QUOTE_SHORTFALL_MESSAGE_PREFIX)) {
+  // Bundle quote far below the route's standalone estimate, above the impact
+  // cap, or not independently verifiable (price-impact.ts): already user-facing.
+  if (
+    msg.startsWith(ROUTE_QUOTE_SHORTFALL_MESSAGE_PREFIX) ||
+    msg.startsWith(ZAP_IMPACT_TOO_HIGH_PREFIX) ||
+    msg.startsWith(ZAP_UNVERIFIED_QUOTE_PREFIX)
+  ) {
     return msg;
   }
   // Already user-facing from the /api/enso proxy (getFriendlyEnsoError)
@@ -83,6 +88,8 @@ export function isRetryableQuoteError(error: unknown, failureCount = 0): boolean
     return false; // server backs off itself; don't pile on
   }
   if (lower.startsWith("enso intent")) return false; // intent guard refused the tx (deterministic for this input)
+  if (msg.startsWith(ZAP_IMPACT_TOO_HIGH_PREFIX)) return false; // same input, same impact; the refetch interval re-quotes
+  if (msg.startsWith(ZAP_UNVERIFIED_QUOTE_PREFIX)) return false; // waits for prices; the refetch interval re-quotes
   if (lower.includes("entry is hidden")) return false; // vault entry disabled in the UI
   if (lower.startsWith("no swap route could")) return false; // Enso could not quote this pair/amount
   if (lower.includes("amountin") && lower.includes("acceptable range")) return false;

@@ -33,6 +33,7 @@ import { useTokenBalances } from "@/hooks/useTokenBalances";
 import { ETH_ADDRESS, applyKnownTokenMetadata, getCustomTokenMetadata } from "@/lib/enso";
 import { cn, formatDisplayAmount } from "@/lib/utils";
 import { parseQuoteError } from "@/lib/quote-errors";
+import { ZAP_IMPACT_TOO_HIGH_PREFIX, ZAP_UNVERIFIED_QUOTE_PREFIX } from "@/lib/price-impact";
 import { isZapsUnavailableError } from "@/lib/zap-availability";
 import { zapPageFallbackPlan } from "@/lib/zap-fallback";
 import { ZapFallbackPanel } from "@/components/ZapFallbackPanel";
@@ -1045,7 +1046,11 @@ export function ZapPageContent() {
                       "Enter amount"
                     ) : hasInsufficientBalance ? (
                       "Insufficient balance"
-                    ) : noRoute && quoteError?.message.toLowerCase().includes("temporarily unavailable") ? (
+                    ) : noRoute && quoteError?.message.startsWith(ZAP_IMPACT_TOO_HIGH_PREFIX) ? (
+                            "Price impact too high"
+                          ) : noRoute && quoteError?.message.startsWith(ZAP_UNVERIFIED_QUOTE_PREFIX) ? (
+                            "Can't verify price"
+                          ) : noRoute && quoteError?.message.toLowerCase().includes("temporarily unavailable") ? (
                       "Route temporarily unavailable"
                     ) : noRoute || !quote ? (
                       "No route found"
