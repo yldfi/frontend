@@ -4,6 +4,9 @@ import { devRemoteBindingsEnabled } from "@/lib/dev-remote-bindings";
 /** Path of the cache worker's vault payload. */
 export const CACHE_WORKER_VAULTS_PATH = "/api/vaults";
 
+/** Path of the shared Enso availability written by the cache worker's probe. */
+export const CACHE_WORKER_ENSO_STATUS_PATH = "/api/enso-status";
+
 // Service bindings ignore the hostname; the cache worker routes on the path only.
 const BINDING_ORIGIN = "https://cache-worker.internal";
 

@@ -1,4 +1,5 @@
 import { EnsoClient } from "@ensofinance/sdk";
+import { EnsoUnavailableError, isEnsoAccountRefusal, isEnsoUnavailable, markEnsoUnavailable } from "./availability";
 
 export const CHAIN_ID = 1; // Ethereum mainnet
 
@@ -102,11 +103,17 @@ export const enqueueEnsoCall = async <T>(fn: () => Promise<T>): Promise<T> => {
 
       for (let attempt = 0; attempt <= ENSO_MAX_RETRIES; attempt += 1) {
         attempts = attempt + 1;
+        if (isEnsoUnavailable()) throw new EnsoUnavailableError();
         try {
           const result = await withEnsoTimeout(fn);
           ok = true;
           return result;
         } catch (error) {
+          // An account-level refusal is also a 429; retrying it cannot succeed.
+          if (isEnsoAccountRefusal(error)) {
+            markEnsoUnavailable();
+            throw new EnsoUnavailableError();
+          }
           if (!isEnsoRateLimit(error) || attempt === ENSO_MAX_RETRIES) {
             throw error;
           }

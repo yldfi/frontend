@@ -21,6 +21,10 @@ import Image from "next/image";
 import { cn } from "@/lib/utils";
 import { PriceImpactConfirmModal } from "@/components/PriceImpactConfirmModal";
 import { parseQuoteError } from "@/lib/quote-errors";
+import { isZapsUnavailableError } from "@/lib/zap-availability";
+import { zapFallbackPlan } from "@/lib/zap-fallback";
+import { ZapFallbackPanel } from "@/components/ZapFallbackPanel";
+import { useZapAvailability } from "@/hooks/useZapAvailability";
 import { isSameAmount, sanitizeAmount } from "@/lib/sanitize";
 import { fillMissingSimulationUsd } from "@/lib/simulation-pricing";
 import { useSettings } from "@/hooks/useSettings";
@@ -791,7 +795,20 @@ export function VaultPageContent({ id }: { id: string }) {
   );
   // Keep the route panel mounted when a quote fails so it shows an error instead of vanishing.
   const zapNoRoute = !zapQuoteSettling && !!zapQuoteError && !!zapAmount && Number(zapAmount) > 0;
-  const zapHasRouteContent = !!zapAmount && Number(zapAmount) > 0 && (!!zapQuote || zapQuoteSettling || zapNoRoute);
+  // Zaps unavailable (routing service refusing our account): offer other ways in or out instead.
+  const { unavailable: zapsReportedUnavailable } = useZapAvailability();
+  // Only once a wallet is connected: before that the form is disabled with "Connect Wallet" anyway.
+  const zapsUnavailable = isConnected && (zapsReportedUnavailable || (zapNoRoute && isZapsUnavailableError(zapQuoteError)));
+  const zapFallback = zapsUnavailable && vault
+    ? zapFallbackPlan({
+        direction: zapDirection,
+        vault: { address: vault.address, symbol: vault.symbol, assetAddress: vault.assetAddress, assetSymbol: vault.assetSymbol },
+        token: (zapDirection === "in" ? zapInputToken : zapOutputToken) ?? null,
+        amount: zapAmount,
+        slippageBps: zapSlippage,
+      })
+    : null;
+  const zapHasRouteContent = !zapsUnavailable && !!zapAmount && Number(zapAmount) > 0 && (!!zapQuote || zapQuoteSettling || zapNoRoute);
   const zapRouteErrorMessage = zapNoRoute ? parseQuoteError(zapQuoteError) : undefined;
   const retryZapQuote = () => void refetchZapQuote();
   const {
@@ -2158,8 +2175,13 @@ export function VaultPageContent({ id }: { id: string }) {
                         </button>
                       </div>
 
-                      {/* Zap In */}
-                      {zapDirection === "in" && (
+                      {/* While zaps are unavailable: other ways in or out, right under the switch */}
+                      {zapFallback && (
+                        <ZapFallbackPanel direction={zapDirection} plan={zapFallback} onLocalAction={(tab) => setActiveTab(tab)} />
+                      )}
+
+                      {/* Zap In (hidden while zaps are unavailable) */}
+                      {zapDirection === "in" && !zapFallback && (
                         <>
                           {/* Input Token + Amount */}
                           <div>
@@ -2174,7 +2196,9 @@ export function VaultPageContent({ id }: { id: string }) {
                                 value={zapAmount}
                                 onChange={(e) => setZapAmount(e.target.value)}
                                 placeholder="0.00"
-                                className="flex-1 min-w-0 bg-transparent mono text-base outline-none ring-0 focus:outline-none focus:ring-0 placeholder:text-[var(--muted-foreground)]/50"
+                                // Zap quotes need a wallet (each is a paid quote built for that address).
+                                disabled={!isConnected}
+                                className="flex-1 min-w-0 bg-transparent mono text-base outline-none ring-0 focus:outline-none focus:ring-0 placeholder:text-[var(--muted-foreground)]/50 disabled:cursor-not-allowed disabled:opacity-50"
                               />
                               <TokenSelector
                                 selectedToken={zapInputToken}
@@ -2212,8 +2236,8 @@ export function VaultPageContent({ id }: { id: string }) {
                         </>
                       )}
 
-                      {/* Zap Out */}
-                      {zapDirection === "out" && (
+                      {/* Zap Out (hidden while zaps are unavailable) */}
+                      {zapDirection === "out" && !zapFallback && (
                         <>
                           {/* Input - Vault Shares */}
                           <div>
@@ -2228,7 +2252,9 @@ export function VaultPageContent({ id }: { id: string }) {
                                 value={zapAmount}
                                 onChange={(e) => setZapAmount(e.target.value)}
                                 placeholder="0.00"
-                                className="flex-1 min-w-0 bg-transparent mono text-base outline-none ring-0 focus:outline-none focus:ring-0 placeholder:text-[var(--muted-foreground)]/50"
+                                // Zap quotes need a wallet (each is a paid quote built for that address).
+                                disabled={!isConnected}
+                                className="flex-1 min-w-0 bg-transparent mono text-base outline-none ring-0 focus:outline-none focus:ring-0 placeholder:text-[var(--muted-foreground)]/50 disabled:cursor-not-allowed disabled:opacity-50"
                               />
                               <span className="mono text-sm font-medium shrink-0">{vault.symbol}</span>
                               <MaxButton
@@ -2266,10 +2292,11 @@ export function VaultPageContent({ id }: { id: string }) {
                         </>
                       )}
 
-                      {/* Zap Details - always render to prevent layout shift */}
+                      {/* Zap Details - always render to prevent layout shift (not while zaps are unavailable) */}
                       <div className={cn(
                         "space-y-2 text-sm",
-                        !zapQuote && "invisible"
+                        !zapQuote && "invisible",
+                        zapFallback && "hidden"
                       )}>
                         <div className="flex items-center justify-between py-1">
                           <span className="text-[var(--muted-foreground)]">Rate</span>
@@ -2337,8 +2364,8 @@ export function VaultPageContent({ id }: { id: string }) {
                         </div>
                       )}
 
-                      {/* Zap Action Button */}
-                      {isConnected ? (
+                      {/* Zap Action Button (or other ways in/out while zaps are unavailable) */}
+                      {zapFallback ? null : isConnected ? (
                         <button
                           onClick={() => guardHighImpact(`Zap ${zapDirection === "in" ? "In" : "Out"}`, async () => {
                             if (showSimulationPreview && effectiveSimulationResult && !showSimulationModal && currentBlock === simulationBlock.current && isZapSimulationForCurrentQuote()) {
@@ -2415,8 +2442,8 @@ export function VaultPageContent({ id }: { id: string }) {
                         </p>
                       )}
 
-                      {/* Enso Attribution + Route Toggle + Slippage Settings */}
-                      <div className="flex items-center justify-between pt-2">
+                      {/* Enso Attribution + Route Toggle + Slippage Settings (not while zaps are unavailable) */}
+                      <div className={cn("flex items-center justify-between pt-2", zapFallback && "hidden")}>
                         <a
                           href="https://www.enso.build"
                           target="_blank"

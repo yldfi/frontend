@@ -1,5 +1,6 @@
 import { ROUTE_QUOTE_SHORTFALL_MESSAGE_PREFIX } from "@/lib/price-impact";
 import { DYNAMIC_ROUTE_UNAVAILABLE_MESSAGE } from "@/lib/enso";
+import { ZAPS_UNAVAILABLE_MESSAGE, isZapsUnavailableError } from "@/lib/zap-availability";
 
 /**
  * Rate limiting, matched on the status text only: an address or amount that
@@ -14,6 +15,7 @@ export function parseQuoteError(error: Error | null | undefined): string {
   const msg = error.message || "";
   const normalizedMsg = msg.toLowerCase();
 
+  if (isZapsUnavailableError(error)) return ZAPS_UNAVAILABLE_MESSAGE;
   // Route deliberately disabled (message names the pair and the workaround)
   if (normalizedMsg.includes("temporarily unavailable")) {
     return msg;
@@ -73,6 +75,7 @@ export function parseQuoteError(error: Error | null | undefined): string {
 export function isRetryableQuoteError(error: unknown, failureCount = 0): boolean {
   const msg = error instanceof Error ? error.message : String(error ?? "");
   const lower = msg.toLowerCase();
+  if (isZapsUnavailableError(error)) return false; // breaker open server-side; the refetch interval re-checks
   if (msg.startsWith(DYNAMIC_ROUTE_UNAVAILABLE_MESSAGE)) return false; // server retried once already
   // Match the status text only: a token address or amount that happens to
   // contain "429" is not a rate limit.

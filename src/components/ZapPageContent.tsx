@@ -33,6 +33,10 @@ import { useTokenBalances } from "@/hooks/useTokenBalances";
 import { ETH_ADDRESS, applyKnownTokenMetadata, getCustomTokenMetadata } from "@/lib/enso";
 import { cn, formatDisplayAmount } from "@/lib/utils";
 import { parseQuoteError } from "@/lib/quote-errors";
+import { isZapsUnavailableError } from "@/lib/zap-availability";
+import { zapPageFallbackPlan } from "@/lib/zap-fallback";
+import { ZapFallbackPanel } from "@/components/ZapFallbackPanel";
+import { useZapAvailability } from "@/hooks/useZapAvailability";
 import { QUOTE_IDLE_MS } from "@/lib/quote-freshness";
 import { aboveMarketWarning, priceImpactClassName } from "@/lib/price-impact";
 import { isSameAmount, sanitizeAmount } from "@/lib/sanitize";
@@ -701,7 +705,22 @@ export function ZapPageContent() {
   // Error display
   const noRoute = !quoteSettling && !!quoteError && !!amount && Number(amount) > 0;
   // Keep the route panel mounted when a quote fails so it shows an error instead of vanishing.
-  const hasRouteContent = !!amount && Number(amount) > 0 && (!!quote || quoteSettling || noRoute);
+  // Zaps unavailable (routing service refusing our account): offer other ways instead.
+  const { unavailable: zapsReportedUnavailable } = useZapAvailability();
+  // Only once a wallet is connected: before that the form is disabled with "Connect Wallet" anyway.
+  const zapsUnavailable = isConnected && (zapsReportedUnavailable || (noRoute && isZapsUnavailableError(quoteError)));
+  const zapFallback = zapsUnavailable
+    ? zapPageFallbackPlan({
+        from: inputToken,
+        to: outputToken,
+        amount,
+        slippageBps: slippage,
+        vaults: Object.entries(VAULTS)
+          .filter(([, v]) => !v.hidden)
+          .map(([id, v]) => ({ id, address: v.address, symbol: v.symbol, assetAddress: v.assetAddress, assetSymbol: v.assetSymbol })),
+      })
+    : null;
+  const hasRouteContent = !zapsUnavailable && !!amount && Number(amount) > 0 && (!!quote || quoteSettling || noRoute);
   const routeErrorMessage = noRoute ? parseQuoteError(quoteError) : undefined;
   const retryQuote = () => void refetchQuote();
   const isPendingTx =
@@ -773,7 +792,9 @@ export function ZapPageContent() {
                       value={amount}
                       onChange={(e) => setAmount(e.target.value)}
                       placeholder="0.00"
-                      className="flex-1 min-w-0 bg-transparent mono text-base outline-none ring-0 focus:outline-none focus:ring-0 placeholder:text-[var(--muted-foreground)]/50"
+                      // Zap quotes need a wallet (each is a paid quote built for that address).
+                      disabled={!isConnected}
+                      className="flex-1 min-w-0 bg-transparent mono text-base outline-none ring-0 focus:outline-none focus:ring-0 placeholder:text-[var(--muted-foreground)]/50 disabled:cursor-not-allowed disabled:opacity-50"
                     />
                     <TokenSelector
                       selectedToken={inputToken}
@@ -803,7 +824,9 @@ export function ZapPageContent() {
                   </div>
                   <div className="bg-[var(--muted)] border border-[var(--border)] rounded-lg p-3 flex items-center gap-2">
                     <span className="mono text-base text-[var(--foreground)] flex-1">
-                      {quoteSettling
+                      {zapFallback
+                        ? ""
+                        : quoteSettling
                         ? requestedOutputAmount || "—"
                         : quote
                         ? formatDisplayAmount(quote.outputAmountFormatted)
@@ -818,8 +841,17 @@ export function ZapPageContent() {
                   </div>
                 </div>
 
+                {/* While zaps are unavailable: other ways for this pair, right under the pair */}
+                {zapFallback && (
+                  <ZapFallbackPanel
+                    direction={Object.values(VAULTS).some((v) => v.address.toLowerCase() === inputToken.address.toLowerCase()) ? "out" : "in"}
+                    plan={zapFallback}
+                    localHref={zapFallback.local?.href}
+                  />
+                )}
+
                 {/* Details */}
-                <div className={cn("space-y-2 text-sm", !quote && "invisible")}>
+                <div className={cn("space-y-2 text-sm", !quote && "invisible", zapFallback && "hidden")}>
                   <div className="flex items-center justify-between py-1">
                     <span className="text-[var(--muted-foreground)]">Rate</span>
                     {quote ? (
@@ -959,8 +991,8 @@ export function ZapPageContent() {
                   </div>
                 )}
 
-                {/* Execute button */}
-                {isConnected ? (
+                {/* Execute button (or other ways while zaps are unavailable) */}
+                {zapFallback ? null : isConnected ? (
                   <button
                     onClick={() => guardHighImpact("Zap", () => void handleExecuteZap())}
                     disabled={
@@ -1036,8 +1068,8 @@ export function ZapPageContent() {
                   </p>
                 )}
 
-                {/* Attribution + settings */}
-                <div className="flex items-center justify-between pt-2">
+                {/* Attribution + settings (not while zaps are unavailable) */}
+                <div className={cn("flex items-center justify-between pt-2", zapFallback && "hidden")}>
                   <a
                     href="https://www.enso.build"
                     target="_blank"
