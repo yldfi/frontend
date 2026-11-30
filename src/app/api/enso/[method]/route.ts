@@ -56,11 +56,29 @@ function getFriendlyEnsoError(message: string): string {
 }
 
 import { createSharedRateLimiter, getClientIp } from "@/lib/rate-limit";
+import { EnsoUnavailableError, isEnsoAccountRefusal, isEnsoUnavailable, markEnsoUnavailable } from "@/lib/enso";
+import { ZAPS_UNAVAILABLE_CODE, ZAPS_UNAVAILABLE_MESSAGE } from "@/lib/zap-availability";
+import { CACHE_WORKER_ENSO_STATUS_PATH, getCacheWorkerFetch } from "@/lib/cache-worker";
 
 const isRateLimited = createSharedRateLimiter("RL_ENSO", 120);
 
 export async function OPTIONS(request: NextRequest) {
   return new NextResponse(null, { status: 204, headers: getCorsHeaders(request) });
+}
+
+/** The cache worker's probe result, if it says unavailable and is under 45 minutes old. Fails open. */
+async function sharedEnsoUnavailable(): Promise<boolean> {
+  const fetchCacheWorker = getCacheWorkerFetch();
+  if (!fetchCacheWorker) return false;
+  try {
+    const response = await fetchCacheWorker(CACHE_WORKER_ENSO_STATUS_PATH, { signal: AbortSignal.timeout(2_000) });
+    if (!response.ok) return false;
+    const status = (await response.json()) as { available?: unknown; checkedAt?: unknown };
+    const at = typeof status.checkedAt === "string" ? Date.parse(status.checkedAt) : NaN;
+    return status.available === false && Number.isFinite(at) && Date.now() - at < 45 * 60 * 1000;
+  } catch {
+    return false;
+  }
 }
 
 export async function POST(
@@ -79,6 +97,25 @@ export async function POST(
     return NextResponse.json(
       { error: "Rate limit exceeded" },
       { status: 429, headers: cors }
+    );
+  }
+
+  // Availability check for the UI: no upstream call. Unavailable if this
+  // isolate's breaker is open or the cache worker's shared probe says so.
+  if (method === "status") {
+    const sharedDown = await sharedEnsoUnavailable();
+    if (sharedDown) markEnsoUnavailable();
+    return NextResponse.json(
+      { available: !(sharedDown || isEnsoUnavailable()) },
+      { headers: { ...cors, "Cache-Control": "no-store" } }
+    );
+  }
+
+  // Breaker open: answer at once, without an upstream call.
+  if (isEnsoUnavailable()) {
+    return NextResponse.json(
+      { error: ZAPS_UNAVAILABLE_MESSAGE, code: ZAPS_UNAVAILABLE_CODE },
+      { status: 503, headers: { ...cors, "Retry-After": "300" } }
     );
   }
 
@@ -581,6 +618,16 @@ export async function POST(
         );
     }
   } catch (error: unknown) {
+    // Account-level refusal (some calls bypass the client queue): open the
+    // breaker and answer neutrally; no upstream text reaches the browser.
+    if (error instanceof EnsoUnavailableError || isEnsoAccountRefusal(error)) {
+      if (!(error instanceof EnsoUnavailableError)) markEnsoUnavailable();
+      console.error(`[Enso Proxy] ${method} unavailable: account-level refusal; breaker open`);
+      return NextResponse.json(
+        { error: ZAPS_UNAVAILABLE_MESSAGE, code: ZAPS_UNAVAILABLE_CODE },
+        { status: 503, headers: { ...cors, "Retry-After": "300" } }
+      );
+    }
     const err = error as { statusCode?: number; message?: string };
     const status = err.statusCode || 500;
     const message = redactUrlsInText(getFriendlyEnsoError(err.message || "Enso API error"));

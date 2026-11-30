@@ -3,6 +3,7 @@
 // Using official Enso SDK: https://github.com/EnsoBuild/sdk-ts
 
 export { DYNAMIC_ROUTE_UNAVAILABLE_MESSAGE } from "./enso/client";
+export { EnsoUnavailableError, isEnsoAccountRefusal, isEnsoUnavailable, markEnsoUnavailable } from "./enso/availability";
 export {
   appendDynamicRouteFloor,
   applySlippageBuffer,

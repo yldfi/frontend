@@ -466,6 +466,41 @@ function isServableLastGood(raw: string): boolean {
   }
 }
 
+// Shared Enso availability for the site's zap UI (read through /api/enso-status).
+const ENSO_STATUS_KEY = "enso-status";
+const ENSO_PROBE_INTERVAL_MS = 15 * 60 * 1000;
+
+/**
+ * At most every 15 minutes, one Enso price request: ok means available; 401/403
+ * or a quota refusal means unavailable; anything else (timeouts, per-second
+ * limits, 5xx) leaves the stored value as it was.
+ */
+async function probeEnso(env: Env, logger: Logger): Promise<void> {
+  if (!env.ENSO_API_KEY) return;
+  const previous = await env.VAULT_CACHE.get(ENSO_STATUS_KEY);
+  if (previous) {
+    try {
+      const at = Date.parse((JSON.parse(previous) as { checkedAt?: string }).checkedAt ?? "");
+      if (Number.isFinite(at) && Date.now() - at < ENSO_PROBE_INTERVAL_MS) return;
+    } catch { /* rewrite a malformed value */ }
+  }
+  let available: boolean | null = null;
+  try {
+    const response = await fetch(`https://api.enso.finance/api/v1/prices/1/${CVX_TOKEN}`, {
+      headers: { Authorization: `Bearer ${env.ENSO_API_KEY}` },
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (response.ok) available = true;
+    else if (response.status === 401 || response.status === 403) available = false;
+    else if (response.status === 429 && /quota/i.test(await response.text().catch(() => ""))) available = false;
+  } catch (e) {
+    logger.warn("probeEnso", "Enso availability probe failed", { error: String(e) });
+  }
+  if (available === null) return;
+  await env.VAULT_CACHE.put(ENSO_STATUS_KEY, JSON.stringify({ available, checkedAt: new Date().toISOString() }));
+  if (!available) logger.warn("probeEnso", "Enso refusing requests; zaps reported unavailable");
+}
+
 /** The last-good copy is rewritten at most this often, to keep KV writes low. */
 const LAST_GOOD_WRITE_INTERVAL_MS = 60 * 60 * 1000;
 
@@ -934,6 +969,11 @@ export default {
       return;
     }
     try {
+      await probeEnso(env, logger);
+    } catch (e) {
+      logger.warn("scheduled", "Enso probe failed (non-fatal)", { error: String(e) });
+    }
+    try {
       const data = await fetchVaultData(env, logger);
       await storeSnapshot(env, data, logger);
       logger.info("scheduled", "Vault data cached", { lastUpdated: data.lastUpdated });
@@ -977,6 +1017,14 @@ export default {
 
       const result = await env.LOGS.prepare(query).bind(...params).all();
       return new Response(JSON.stringify(result.results), {
+        headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+      });
+    }
+
+    // GET /api/enso-status - Shared Enso availability (written by the cron probe)
+    if (url.pathname === "/api/enso-status") {
+      const status = await env.VAULT_CACHE.get(ENSO_STATUS_KEY);
+      return new Response(status ?? JSON.stringify({ available: null }), {
         headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
       });
     }

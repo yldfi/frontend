@@ -123,6 +123,9 @@ async function outbound(req) {
     console.log('PASS log reads require the refresh secret');
     await (await mf.getWorker()).scheduled({ cron: '*/5 * * * *' });
     assert(await env.HISTORY.get('history/yspxcvx.json'));
+    assert.equal(JSON.parse(await env.VAULT_CACHE.get('enso-status')).available, true);
+    r = await mf.dispatchFetch('http://localhost/api/enso-status'); assert.equal((await r.json()).available, true);
+    console.log('PASS cron records shared Enso availability');
     console.log('PASS healthy scheduled refresh and R2 history sampling');
   } finally { await mf.dispose(); }
 })().catch(e => { console.error(e); process.exitCode = 1; });
