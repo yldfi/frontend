@@ -5,12 +5,13 @@ function isSwapStep(step: RouteStep): boolean {
   return step.action?.toLowerCase() === "swap";
 }
 
-// A mint at par (CVX -> pxCVX) changes market value like a swap does: pxCVX can trade
-// below CVX, so a large zap that mints loses value even with no "Swap" step.
-// Wrap/Unwrap/Exit/Redeem/Deposit are 1:1 or at NAV and stay excluded.
+// A mint at par (CVX -> pxCVX) or Curve AMM liquidity add/remove changes market value
+// like a swap does (imbalance fee / slippage / bonus), so large zaps must show real
+// price impact even without an explicit "Swap" step.
+// 1:1 vault/gauge deposits, wraps, unwraps, and NAV redeems stay excluded.
 function isValueChangingStep(step: RouteStep): boolean {
   // Compound labels such as "Swap + Mint" count too.
-  return /\b(swap|mint)\b/i.test(step.action ?? "");
+  return /\b(swap|mint|add liquidity|remove liquidity)\b/i.test(step.action ?? "");
 }
 
 function parseRawTokenAmount(value: string | undefined, decimals = 18): number | null {
@@ -119,13 +120,18 @@ export function annotateEnsoStepSlippage(
     return routeInfo;
   }
 
-  const ensoStepIdx = routeInfo.steps.findIndex((step) => step.protocol === "Enso");
-  if (ensoStepIdx < 0) return routeInfo;
+  let targetStepIdx = routeInfo.steps.findIndex((step) => step.protocol === "Enso");
+  if (targetStepIdx < 0) {
+    targetStepIdx = routeInfo.steps.findIndex((step) =>
+      /\b(add liquidity|remove liquidity)\b/i.test(step.action ?? ""),
+    );
+  }
+  if (targetStepIdx < 0) return routeInfo;
 
   return {
     ...routeInfo,
     steps: routeInfo.steps.map((step, index) =>
-      index === ensoStepIdx ? { ...step, slippage: priceImpact } : step,
+      index === targetStepIdx ? { ...step, slippage: priceImpact } : step,
     ),
   };
 }

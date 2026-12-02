@@ -423,11 +423,44 @@ export async function fetchYscvxCrvLpZapInRoute(params: {
   let expectedLp = 0n;
 
   if (isYscvxCrvInput) {
-    // Compare direct heavy-side deposit vs balanced split (avoid paying swap fees
-    // when pool is already 96%+ yscvxCRV).
+    // Compare direct single-sided yscvxCRV deposit vs balanced split (converting
+    // ~bal0/bal1 value into CRV via Maverick V2 or Redeem + Curve cvxCRV/CRV NG).
+    // Even when yscvxCRV is the heavy coin (~91.4%), large deposits relative to
+    // pool TVL still suffer heavy Curve AMM imbalance fees unless balanced.
     const directLp = calcExpectedLpMint(poolState, 0n, amountInBig);
-    const heavy = heavierCoinIndex(poolState);
-    if (heavy === 1) {
+    const probeCvx = (amountInBig * poolState.yscvxCrvAssetsPerShare) / SCALE;
+    const probeCrvOut = await quoteCurveCvxCrvToCrv(probeCvx);
+
+    let useBalanced = false;
+    let balForCrv = 0n;
+    let balForYscvxCrv = amountInBig;
+    let balCrvOut = 0n;
+    let balRedeemCvxEst = 0n;
+    let balUseMaverick = false;
+    let balancedLp = 0n;
+
+    if (probeCrvOut > 0n) {
+      const ysPerCrvScaled = (amountInBig * SCALE) / probeCrvOut;
+      const split = calcBalancedSplit(amountInBig, poolState.balances, ysPerCrvScaled);
+      if (split.forCrv > 0n) {
+        balForCrv = split.forCrv;
+        balForYscvxCrv = split.forYscvxCrv;
+        balRedeemCvxEst = (balForCrv * poolState.yscvxCrvAssetsPerShare) / SCALE;
+        const [[mavQuote], curveCrvOut] = await Promise.all([
+          quoteMaverickCrvToYscvxCrvBatch([balForCrv], true),
+          quoteCurveCvxCrvToCrv(balRedeemCvxEst),
+        ]);
+        balUseMaverick = mavQuote.out > curveCrvOut && mavQuote.out > 0n;
+        balCrvOut = balUseMaverick ? mavQuote.out : curveCrvOut;
+        if (balCrvOut > 0n) {
+          balancedLp = calcExpectedLpMint(poolState, balCrvOut, balForYscvxCrv);
+          // Require >10 bps LP improvement to outweigh the extra conversion leg gas.
+          useBalanced = balancedLp * 10_000n > directLp * 10_010n;
+        }
+      }
+    }
+
+    if (!useBalanced) {
       expectedLp = directLp;
       const minMint = calculateMinDy(expectedLp, totalSlippageBps);
       pushAction(actions, rawApproveCallAction(YSCVXCRV_LP.YSCVXCRV, YSCVXCRV_LP.POOL, params.amountIn));
@@ -443,115 +476,141 @@ export async function fetchYscvxCrvLpZapInRoute(params: {
       steps.push(
         createRouteStep({
           tokenAddress: YSCVXCRV_LP.YSCVXCRV,
+          outputTokenSymbol: "yscvxCRV/CRV",
           amount: amountInBig,
-          action: "Deposit",
-          description: "yscvxCRV into Curve yscvxCRV/CRV pool",
+          action: "Add Liquidity",
+          description: "to yscvxCRV/CRV pool",
           protocol: "Curve",
         }),
       );
       appendWrapLpToTarget(actions, target, ref(addIdx), params.fromAddress);
     } else {
-      // Pool flipped CRV-heavy: redeem portion -> swap cvxCRV -> CRV -> balanced add_liquidity.
-      const probeCvx = (amountInBig * poolState.yscvxCrvAssetsPerShare) / SCALE;
-      const probeCrvOut = BigInt(
-        await estimateRouteOutput(params.fromAddress, TOKENS.CVXCRV, YSCVXCRV_LP.CRV, probeCvx.toString(), slippage),
-      );
-      const ysPerCrvScaled = (amountInBig * SCALE) / probeCrvOut;
-      const { forCrv, forYscvxCrv } = calcBalancedSplit(amountInBig, poolState.balances, ysPerCrvScaled);
+      expectedLp = balancedLp;
+      const minMint = calculateMinDy(expectedLp, totalSlippageBps);
+      const minCrvOut = calculateMinDy(balCrvOut, totalSlippageBps);
 
-      if (forCrv === 0n) {
-        expectedLp = directLp;
-        const minMint = calculateMinDy(expectedLp, totalSlippageBps);
-        pushAction(actions, rawApproveCallAction(YSCVXCRV_LP.YSCVXCRV, YSCVXCRV_LP.POOL, params.amountIn));
-        const addIdx = pushAction(
+      if (balUseMaverick) {
+        pushAction(
           actions,
-          rawCallConsumingInput(params.amountIn, YSCVXCRV_LP.YSCVXCRV, {
-            address: YSCVXCRV_LP.POOL,
-            method: "add_liquidity",
-            abi: ADD_LIQUIDITY_ABI,
-            args: [["0", params.amountIn], minMint, lpRecipient],
+          rawApproveCallAction(YSCVXCRV_LP.YSCVXCRV, YSCVXCRV_LP.MAVERICK_ROUTER, balForCrv.toString()),
+        );
+        pushAction(
+          actions,
+          rawCallConsumingInput(balForCrv.toString(), YSCVXCRV_LP.YSCVXCRV, {
+            address: YSCVXCRV_LP.MAVERICK_ROUTER,
+            method: "exactInputSingle",
+            abi: MAVERICK_EXACT_INPUT_ABI,
+            args: [
+              ENSO_SHORTCUTS,
+              YSCVXCRV_LP.MAVERICK_POOL,
+              true,
+              balForCrv.toString(),
+              minCrvOut,
+            ],
           }),
         );
-        appendWrapLpToTarget(actions, target, ref(addIdx), params.fromAddress);
-      } else {
-        const redeemCvxEst = (forCrv * poolState.yscvxCrvAssetsPerShare) / SCALE;
-        const crvLegOut = BigInt(
-          (
-            await fetchDynamicInputEstimate({
-              fromAddress: params.fromAddress,
-              tokenIn: TOKENS.CVXCRV,
-              tokenOut: YSCVXCRV_LP.CRV,
-              amountIn: redeemCvxEst.toString(),
-              slippage,
-            })
-          ).amountOut,
+        steps.push(
+          createRouteStep({
+            tokenAddress: YSCVXCRV_LP.YSCVXCRV,
+            outputTokenSymbol: "CRV",
+            amount: balForCrv,
+            action: "Swap",
+            description: "for CRV",
+            protocol: "Maverick",
+          }),
         );
-        expectedLp = calcExpectedLpMint(poolState, crvLegOut, forYscvxCrv);
-        const minMint = calculateMinDy(expectedLp, totalSlippageBps);
-
+      } else {
         const redeemIdx = pushAction(actions, {
           protocol: "erc4626",
           action: "redeem",
           args: {
             tokenIn: YSCVXCRV_LP.YSCVXCRV,
             tokenOut: TOKENS.CVXCRV,
-            amountIn: forCrv.toString(),
+            amountIn: balForCrv.toString(),
             primaryAddress: YSCVXCRV_LP.YSCVXCRV,
           },
         });
-        const routeIdx = pushAction(actions, {
-          protocol: "enso",
-          action: "route",
-          args: {
-            tokenIn: TOKENS.CVXCRV,
-            tokenOut: YSCVXCRV_LP.CRV,
-            amountIn: ref(redeemIdx),
-            slippage,
-          },
-        });
-        appendDynamicRouteFloor(actions, routeIdx, crvLegOut, slippage);
-
-        const addIdx = appendBalancedAddLiquidity({
+        pushAction(
           actions,
-          poolState,
-          minMint,
-          lpRecipient,
-          dustReceiver: params.fromAddress,
-          directInputPull:
-            forYscvxCrv > 0n ? { token: YSCVXCRV_LP.YSCVXCRV, amount: forYscvxCrv.toString() } : undefined,
+          rawApproveCallAction(TOKENS.CVXCRV, YSCVXCRV_LP.CURVE_CVXCRV_POOL, ref(redeemIdx)),
+        );
+        pushAction(actions, {
+          protocol: "enso",
+          action: "call",
+          args: {
+            address: YSCVXCRV_LP.CURVE_CVXCRV_POOL,
+            method: "exchange",
+            abi: CURVE_EXCHANGE_ABI,
+            args: ["1", "0", ref(redeemIdx), minCrvOut, ENSO_SHORTCUTS],
+          },
         });
         steps.push(
           createRouteStep({
             tokenAddress: YSCVXCRV_LP.YSCVXCRV,
-            amount: forCrv,
+            outputTokenSymbol: "cvxCRV",
+            amount: balForCrv,
             action: "Redeem",
-            description: "yscvxCRV for cvxCRV",
+            description: "for cvxCRV",
             protocol: "yld",
           }),
           createRouteStep({
             tokenAddress: TOKENS.CVXCRV,
-            amount: redeemCvxEst,
+            outputTokenSymbol: "CRV",
+            amount: balRedeemCvxEst,
             action: "Swap",
-            description: "cvxCRV for CRV",
-            protocol: "Enso",
-          }),
-          createRouteStep({
-            tokenAddress: YSCVXCRV_LP.POOL,
-            amount: expectedLp,
-            action: "Deposit",
-            description: "Balanced CRV + yscvxCRV into Curve pool",
+            description: "for CRV",
             protocol: "Curve",
           }),
         );
-        appendWrapLpToTarget(actions, target, ref(addIdx), params.fromAddress);
       }
+
+      const addIdx = appendBalancedAddLiquidity({
+        actions,
+        poolState,
+        minMint,
+        lpRecipient,
+        dustReceiver: params.fromAddress,
+        directInputPull:
+          balForYscvxCrv > 0n ? { token: YSCVXCRV_LP.YSCVXCRV, amount: balForYscvxCrv.toString() } : undefined,
+      });
+      steps.push(
+        createRouteStep({
+          tokenAddress: YSCVXCRV_LP.POOL,
+          amount: expectedLp,
+          action: "Add Liquidity",
+          description: "balanced CRV + yscvxCRV",
+          protocol: "Curve",
+        }),
+      );
+      appendWrapLpToTarget(actions, target, ref(addIdx), params.fromAddress);
     }
   } else if (isCvxCrvInput) {
-    const heavy = heavierCoinIndex(poolState);
     const fullYs = (amountInBig * SCALE) / poolState.yscvxCrvAssetsPerShare;
     const directLp = calcExpectedLpMint(poolState, 0n, fullYs);
+    const crvFullOut = await quoteCurveCvxCrvToCrv(amountInBig);
 
-    if (heavy === 1) {
+    let useBalanced = false;
+    let balForCrv = 0n;
+    let balForYscvxCrv = amountInBig;
+    let balCrvOut = 0n;
+    let balancedLp = 0n;
+
+    if (crvFullOut > 0n) {
+      const ysPerCrvScaled = (fullYs * SCALE) / crvFullOut;
+      const split = calcBalancedSplit(amountInBig, poolState.balances, ysPerCrvScaled);
+      if (split.forCrv > 0n) {
+        balForCrv = split.forCrv;
+        balForYscvxCrv = split.forYscvxCrv;
+        balCrvOut = await quoteCurveCvxCrvToCrv(balForCrv);
+        const ysOut = (balForYscvxCrv * SCALE) / poolState.yscvxCrvAssetsPerShare;
+        if (balCrvOut > 0n) {
+          balancedLp = calcExpectedLpMint(poolState, balCrvOut, ysOut);
+          useBalanced = balancedLp * 10_000n > directLp * 10_010n;
+        }
+      }
+    }
+
+    if (!useBalanced) {
       expectedLp = directLp;
       const minMint = calculateMinDy(expectedLp, totalSlippageBps);
       const depIdx = pushAction(actions, {
@@ -578,63 +637,48 @@ export async function fetchYscvxCrvLpZapInRoute(params: {
       steps.push(
         createRouteStep({
           tokenAddress: TOKENS.CVXCRV,
+          outputTokenSymbol: "yscvxCRV",
           amount: amountInBig,
           action: "Deposit",
-          description: "cvxCRV into yscvxCRV",
+          description: "into yscvxCRV",
           protocol: "yld",
         }),
         createRouteStep({
           tokenAddress: YSCVXCRV_LP.YSCVXCRV,
+          outputTokenSymbol: "yscvxCRV/CRV",
           amount: fullYs,
-          action: "Deposit",
-          description: "yscvxCRV into Curve yscvxCRV/CRV pool",
+          action: "Add Liquidity",
+          description: "to yscvxCRV/CRV pool",
           protocol: "Curve",
         }),
       );
       appendWrapLpToTarget(actions, target, ref(addIdx), params.fromAddress);
     } else {
-      const crvFullOut = BigInt(
-        await estimateRouteOutput(params.fromAddress, TOKENS.CVXCRV, YSCVXCRV_LP.CRV, params.amountIn, slippage),
-      );
-      const ysPerCrvScaled = (fullYs * SCALE) / crvFullOut;
-      const { forCrv, forYscvxCrv } = calcBalancedSplit(amountInBig, poolState.balances, ysPerCrvScaled);
-
-      const crvOut =
-        forCrv > 0n
-          ? BigInt(
-              await estimateRouteOutput(
-                params.fromAddress,
-                TOKENS.CVXCRV,
-                YSCVXCRV_LP.CRV,
-                forCrv.toString(),
-                slippage,
-              ),
-            )
-          : 0n;
-      const ysOut = (forYscvxCrv * SCALE) / poolState.yscvxCrvAssetsPerShare;
-      expectedLp = calcExpectedLpMint(poolState, crvOut, ysOut);
+      expectedLp = balancedLp;
       const minMint = calculateMinDy(expectedLp, totalSlippageBps);
+      const minCrvOut = calculateMinDy(balCrvOut, totalSlippageBps);
 
-      if (forCrv > 0n) {
-        pushAction(actions, {
-          protocol: "enso",
-          action: "route",
-          args: {
-            tokenIn: TOKENS.CVXCRV,
-            tokenOut: YSCVXCRV_LP.CRV,
-            amountIn: forCrv.toString(),
-            slippage,
-          },
-        });
-      }
-      if (forYscvxCrv > 0n) {
+      pushAction(
+        actions,
+        rawApproveCallAction(TOKENS.CVXCRV, YSCVXCRV_LP.CURVE_CVXCRV_POOL, balForCrv.toString()),
+      );
+      pushAction(
+        actions,
+        rawCallConsumingInput(balForCrv.toString(), TOKENS.CVXCRV, {
+          address: YSCVXCRV_LP.CURVE_CVXCRV_POOL,
+          method: "exchange",
+          abi: CURVE_EXCHANGE_ABI,
+          args: ["1", "0", balForCrv.toString(), minCrvOut, ENSO_SHORTCUTS],
+        }),
+      );
+      if (balForYscvxCrv > 0n) {
         pushAction(actions, {
           protocol: "erc4626",
           action: "deposit",
           args: {
             tokenIn: TOKENS.CVXCRV,
             tokenOut: YSCVXCRV_LP.YSCVXCRV,
-            amountIn: forYscvxCrv.toString(),
+            amountIn: balForYscvxCrv.toString(),
             primaryAddress: YSCVXCRV_LP.YSCVXCRV,
           },
         });
@@ -649,23 +693,25 @@ export async function fetchYscvxCrvLpZapInRoute(params: {
       steps.push(
         createRouteStep({
           tokenAddress: TOKENS.CVXCRV,
-          amount: forCrv,
+          outputTokenSymbol: "CRV",
+          amount: balForCrv,
           action: "Swap",
-          description: "cvxCRV for CRV",
-          protocol: "Enso",
+          description: "for CRV",
+          protocol: "Curve",
         }),
         createRouteStep({
           tokenAddress: TOKENS.CVXCRV,
-          amount: forYscvxCrv,
+          outputTokenSymbol: "yscvxCRV",
+          amount: balForYscvxCrv,
           action: "Deposit",
-          description: "cvxCRV into yscvxCRV",
+          description: "into yscvxCRV",
           protocol: "yld",
         }),
         createRouteStep({
           tokenAddress: YSCVXCRV_LP.POOL,
           amount: expectedLp,
-          action: "Deposit",
-          description: "Balanced CRV + yscvxCRV into Curve pool",
+          action: "Add Liquidity",
+          description: "balanced CRV + yscvxCRV",
           protocol: "Curve",
         }),
       );
@@ -703,9 +749,10 @@ export async function fetchYscvxCrvLpZapInRoute(params: {
       steps.push(
         createRouteStep({
           tokenAddress: YSCVXCRV_LP.CRV,
+          outputTokenSymbol: "yscvxCRV/CRV",
           amount: amountInBig,
-          action: "Deposit",
-          description: "CRV into Curve yscvxCRV/CRV pool",
+          action: "Add Liquidity",
+          description: "to yscvxCRV/CRV pool",
           protocol: "Curve",
         }),
       );
@@ -804,9 +851,10 @@ export async function fetchYscvxCrvLpZapInRoute(params: {
         steps.push(
           createRouteStep({
             tokenAddress: YSCVXCRV_LP.CRV,
+            outputTokenSymbol: "yscvxCRV",
             amount: split.maverickIn,
             action: "Swap",
-            description: "CRV for yscvxCRV via Maverick V2",
+            description: "for yscvxCRV",
             protocol: "Maverick",
           }),
         );
@@ -837,16 +885,18 @@ export async function fetchYscvxCrvLpZapInRoute(params: {
         steps.push(
           createRouteStep({
             tokenAddress: YSCVXCRV_LP.CRV,
+            outputTokenSymbol: "cvxCRV",
             amount: split.ensoIn,
             action: "Swap",
-            description: "CRV for cvxCRV",
+            description: "for cvxCRV",
             protocol: "Enso",
           }),
           createRouteStep({
             tokenAddress: TOKENS.CVXCRV,
+            outputTokenSymbol: "yscvxCRV",
             amount: (ensoExpectedYs * poolState.yscvxCrvAssetsPerShare) / SCALE,
             action: "Deposit",
-            description: "cvxCRV into yscvxCRV",
+            description: "into yscvxCRV",
             protocol: "yld",
           }),
         );
@@ -881,11 +931,11 @@ export async function fetchYscvxCrvLpZapInRoute(params: {
         createRouteStep({
           tokenAddress: YSCVXCRV_LP.POOL,
           amount: expectedLp,
-          action: "Deposit",
+          action: "Add Liquidity",
           description:
             crvKeep > 0n
-              ? "Balanced CRV + yscvxCRV into Curve pool"
-              : "yscvxCRV into Curve yscvxCRV/CRV pool",
+              ? "balanced CRV + yscvxCRV"
+              : "to yscvxCRV/CRV pool",
           protocol: "Curve",
         }),
       );
@@ -929,9 +979,10 @@ export async function fetchYscvxCrvLpZapInRoute(params: {
         createRouteStep({
           tokenAddress: params.inputToken,
           tokenSymbol: inputSymbol,
+          outputTokenSymbol: "CRV",
           amount: forCrv,
           action: "Swap",
-          description: `${inputSymbol} for CRV`,
+          description: "for CRV",
           protocol: "Enso",
         }),
       );
@@ -963,16 +1014,18 @@ export async function fetchYscvxCrvLpZapInRoute(params: {
         createRouteStep({
           tokenAddress: params.inputToken,
           tokenSymbol: inputSymbol,
+          outputTokenSymbol: "cvxCRV",
           amount: forYscvxCrv,
           action: "Swap",
-          description: `${inputSymbol} for cvxCRV`,
+          description: "for cvxCRV",
           protocol: "Enso",
         }),
         createRouteStep({
           tokenAddress: TOKENS.CVXCRV,
+          outputTokenSymbol: "yscvxCRV",
           amount: cvxLegOut,
           action: "Deposit",
-          description: "cvxCRV into yscvxCRV",
+          description: "into yscvxCRV",
           protocol: "yld",
         }),
       );
@@ -1020,11 +1073,11 @@ export async function fetchYscvxCrvLpZapInRoute(params: {
       createRouteStep({
         tokenAddress: YSCVXCRV_LP.POOL,
         amount: expectedLp,
-        action: "Deposit",
+        action: "Add Liquidity",
         description:
           forCrv > 0n && forYscvxCrv > 0n
-            ? "Balanced CRV + yscvxCRV into Curve pool"
-            : "yscvxCRV into Curve yscvxCRV/CRV pool",
+            ? "balanced CRV + yscvxCRV"
+            : "to yscvxCRV/CRV pool",
         protocol: "Curve",
       }),
     );
@@ -1032,14 +1085,17 @@ export async function fetchYscvxCrvLpZapInRoute(params: {
   }
 
   const expectedTargetOut = lpToTargetShares(expectedLp, targetPps);
+  const receiveDescription =
+    target.kind === "erc4626" || target.kind === "yearn-v2" ? "vault shares" : "tokens";
   if (target.kind !== "lp") {
     steps.push(
       createRouteStep({
-        tokenAddress: target.address,
-        tokenSymbol: target.symbol,
-        amount: expectedTargetOut,
+        tokenAddress: YSCVXCRV_LP.POOL,
+        tokenSymbol: "yscvxCRV/CRV",
+        outputTokenSymbol: target.symbol,
+        amount: expectedLp,
         action: "Deposit",
-        description: `LP into ${target.name}`,
+        description: `into ${target.symbol}`,
         protocol: target.protocol,
       }),
     );
@@ -1050,7 +1106,7 @@ export async function fetchYscvxCrvLpZapInRoute(params: {
       tokenSymbol: target.symbol,
       amount: expectedTargetOut,
       action: "Receive",
-      description: `${target.symbol} tokens`,
+      description: receiveDescription,
       protocol: target.protocol,
     }),
   );
@@ -1138,9 +1194,10 @@ export async function fetchYscvxCrvLpZapOutRoute(params: {
       createRouteStep({
         tokenAddress: source.address,
         tokenSymbol: source.symbol,
+        outputTokenSymbol: "yscvxCRV/CRV",
         amount: amountInBig,
-        action: "Exit",
-        description: `Unwrap ${source.symbol} to Curve LP`,
+        action: "Withdraw",
+        description: "to yscvxCRV/CRV",
         protocol: source.protocol,
       }),
     );
@@ -1165,9 +1222,10 @@ export async function fetchYscvxCrvLpZapOutRoute(params: {
   steps.push(
     createRouteStep({
       tokenAddress: YSCVXCRV_LP.POOL,
+      outputTokenSymbol: heavyIdx === 1 ? "yscvxCRV" : "CRV",
       amount: expectedLp,
-      action: "Exit",
-      description: `Remove LP as ${heavyIdx === 1 ? "yscvxCRV" : "CRV"}`,
+      action: "Remove Liquidity",
+      description: `for ${heavyIdx === 1 ? "yscvxCRV" : "CRV"}`,
       protocol: "Curve",
     }),
   );
@@ -1216,9 +1274,10 @@ export async function fetchYscvxCrvLpZapOutRoute(params: {
         steps.push(
           createRouteStep({
             tokenAddress: YSCVXCRV_LP.YSCVXCRV,
+            outputTokenSymbol: "CRV",
             amount: expectedCoinOut,
             action: "Swap",
-            description: "yscvxCRV for CRV via Maverick V2",
+            description: "for CRV",
             protocol: "Maverick",
           }),
         );
@@ -1256,16 +1315,18 @@ export async function fetchYscvxCrvLpZapOutRoute(params: {
         steps.push(
           createRouteStep({
             tokenAddress: YSCVXCRV_LP.YSCVXCRV,
+            outputTokenSymbol: "cvxCRV",
             amount: expectedCoinOut,
             action: "Redeem",
-            description: "yscvxCRV for cvxCRV",
+            description: "for cvxCRV",
             protocol: "yld",
           }),
           createRouteStep({
             tokenAddress: TOKENS.CVXCRV,
+            outputTokenSymbol: "CRV",
             amount: expectedCvxCrv,
             action: "Swap",
-            description: "cvxCRV for CRV via Curve",
+            description: "for CRV",
             protocol: "Curve",
           }),
         );
@@ -1291,9 +1352,10 @@ export async function fetchYscvxCrvLpZapOutRoute(params: {
         steps.push(
           createRouteStep({
             tokenAddress: YSCVXCRV_LP.YSCVXCRV,
+            outputTokenSymbol: "cvxCRV",
             amount: expectedCoinOut,
             action: "Redeem",
-            description: "yscvxCRV for cvxCRV",
+            description: "for cvxCRV",
             protocol: "yld",
           }),
         );
@@ -1335,9 +1397,10 @@ export async function fetchYscvxCrvLpZapOutRoute(params: {
           steps.push(
             createRouteStep({
               tokenAddress: TOKENS.CVXCRV,
+              outputTokenSymbol: "CRV",
               amount: expectedSwapIn,
               action: "Swap",
-              description: "cvxCRV for CRV via Curve",
+              description: "for CRV",
               protocol: "Curve",
             }),
           );
@@ -1379,9 +1442,10 @@ export async function fetchYscvxCrvLpZapOutRoute(params: {
         steps.push(
           createRouteStep({
             tokenAddress: swapTokenIn,
+            outputTokenSymbol: outputSymbol,
             amount: expectedSwapIn,
             action: "Swap",
-            description: `${getTokenSymbol(swapTokenIn)} for ${outputSymbol}`,
+            description: `for ${outputSymbol}`,
             protocol: "Enso",
           }),
         );
@@ -1395,7 +1459,7 @@ export async function fetchYscvxCrvLpZapOutRoute(params: {
       tokenSymbol: outputSymbol,
       amount: expectedFinalOut,
       action: "Receive",
-      description: `${outputSymbol} tokens`,
+      description: "tokens",
       protocol: finalProtocol,
     }),
   );
@@ -1538,9 +1602,10 @@ export async function fetchYscvxCrvLpMigrateRoute(params: {
       createRouteStep({
         tokenAddress: source.address,
         tokenSymbol: source.symbol,
+        outputTokenSymbol: "yscvxCRV/CRV",
         amount: amountInBig,
-        action: "Exit",
-        description: `Unwrap ${source.symbol} to Curve LP`,
+        action: "Withdraw",
+        description: "to yscvxCRV/CRV",
         protocol: source.protocol,
       }),
     );
@@ -1561,14 +1626,17 @@ export async function fetchYscvxCrvLpMigrateRoute(params: {
     }
   }
 
+  const migrateReceiveDescription =
+    target.kind === "erc4626" || target.kind === "yearn-v2" ? "vault shares" : "tokens";
   if (target.kind !== "lp") {
     steps.push(
       createRouteStep({
-        tokenAddress: target.address,
-        tokenSymbol: target.symbol,
-        amount: expectedOut,
+        tokenAddress: YSCVXCRV_LP.POOL,
+        tokenSymbol: "yscvxCRV/CRV",
+        outputTokenSymbol: target.symbol,
+        amount: expectedLp,
         action: "Deposit",
-        description: `LP into ${target.name}`,
+        description: `into ${target.symbol}`,
         protocol: target.protocol,
       }),
     );
@@ -1579,7 +1647,7 @@ export async function fetchYscvxCrvLpMigrateRoute(params: {
       tokenSymbol: target.symbol,
       amount: expectedOut,
       action: "Receive",
-      description: `${target.symbol} tokens`,
+      description: migrateReceiveDescription,
       protocol: target.protocol,
     }),
   );

@@ -153,9 +153,10 @@ export interface LegacyMorphoPermitRequest {
 
 // Individual route step for detailed display
 export interface RouteStep {
-  tokenSymbol: string;      // Token symbol shown in the pill (output of this step)
+  tokenSymbol: string;      // Token symbol shown in the pill
   tokenAddress?: string;    // Address for icon lookup
-  action: string;           // "Swap", "Mint", "Lock", "Stake", "Deposit", "Redeem", "Withdraw"
+  outputTokenSymbol?: string; // Optional output token symbol for [in -> out] display
+  action: string;           // "Swap", "Mint", "Add Liquidity", "Remove Liquidity", "Stake", "Deposit", "Redeem", "Withdraw"
   description?: string;     // Optional: "for CVX", "from crvUSD", etc. (action is primary label)
   protocol: string;         // Protocol name (e.g., "Enso", "Curve", "Convex", "Yearn")
   amount?: string;          // Optional: formatted amount for this step

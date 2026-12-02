@@ -152,4 +152,32 @@ describe("price impact route semantics", () => {
     expect(annotated?.steps[0].slippage).toBe(0.75);
     expect(annotated?.steps[1].slippage).toBeUndefined();
   });
+
+  it("computes USD price impact and annotates Curve AMM add/remove liquidity steps", () => {
+    const addRoute: RouteInfo = {
+      steps: [
+        { tokenSymbol: "yscvxCRV", outputTokenSymbol: "yscvxCRV/CRV", action: "Add Liquidity", protocol: "Curve" },
+        { tokenSymbol: "yscvxCRV/CRV", outputTokenSymbol: "sd-yscvxCRVLP-vault", action: "Deposit", protocol: "Stake DAO" },
+        { tokenSymbol: "sd-yscvxCRVLP-vault", action: "Receive", description: "vault shares", protocol: "Stake DAO" },
+      ],
+    };
+
+    expect(routeHasSwap(addRoute)).toBe(true);
+    const impact = calculateRoutePriceImpact(13_050, 12_991.49, addRoute);
+    expect(impact).toBeCloseTo(0.45, 2);
+
+    const annotated = annotateEnsoStepSlippage(addRoute, impact);
+    expect(annotated?.steps[0].slippage).toBeCloseTo(0.45, 2);
+    expect(annotated?.steps[1].slippage).toBeUndefined();
+
+    const removeRoute: RouteInfo = {
+      steps: [
+        { tokenSymbol: "sd-yscvxCRVLP-vault", action: "Withdraw", protocol: "Stake DAO" },
+        { tokenSymbol: "yscvxCRV/CRV", action: "Remove Liquidity", protocol: "Curve" },
+        { tokenSymbol: "yscvxCRV", action: "Receive", description: "tokens", protocol: "Curve" },
+      ],
+    };
+    expect(routeHasSwap(removeRoute)).toBe(true);
+    expect(calculateRoutePriceImpact(13_000, 12_900, removeRoute)).toBeCloseTo(0.77, 2);
+  });
 });

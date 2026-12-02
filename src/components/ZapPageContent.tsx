@@ -39,7 +39,7 @@ import { zapPageFallbackPlan } from "@/lib/zap-fallback";
 import { ZapFallbackPanel } from "@/components/ZapFallbackPanel";
 import { useZapAvailability } from "@/hooks/useZapAvailability";
 import { QUOTE_IDLE_MS } from "@/lib/quote-freshness";
-import { aboveMarketWarning, priceImpactClassName } from "@/lib/price-impact";
+import { aboveMarketWarning, priceImpactClassName, routeHasSwap } from "@/lib/price-impact";
 import { isSameAmount, sanitizeAmount } from "@/lib/sanitize";
 import { fillMissingSimulationUsd } from "@/lib/simulation-pricing";
 import { getMaxEthAmount } from "@/lib/eth-gas";
@@ -882,6 +882,19 @@ export function ZapPageContent() {
                       {aboveMarketWarning(quote?.priceImpact)}
                     </p>
                   )}
+                  {quote && !quote.directVault && routeHasSwap(quote.routeInfo) && (() => {
+                    const bps = Math.min(10_000, Math.max(0, Number(slippage) || 0));
+                    const minRaw = (BigInt(quote.outputAmount) * BigInt(10_000 - bps)) / 10_000n;
+                    const minFormatted = formatDisplayAmount(formatUnits(minRaw, outputToken.decimals));
+                    return (
+                      <div className="flex items-center justify-between py-1">
+                        <span className="text-[var(--muted-foreground)]">Min. received</span>
+                        <span className="mono">
+                          {minFormatted} {outputToken.symbol}
+                        </span>
+                      </div>
+                    );
+                  })()}
                   <div className="flex items-center justify-between py-1">
                     <span className="text-[var(--muted-foreground)]">Value</span>
                     <span className="mono">
