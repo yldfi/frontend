@@ -76,7 +76,10 @@ export type EnsoIntentName =
   | "legacyMorphoZapIn"
   | "yscvxCrvLpZapIn"
   | "yscvxCrvLpZapOut"
-  | "yscvxCrvLpMigrate";
+  | "yscvxCrvLpMigrate"
+  | "curveLpZapIn"
+  | "curveLpZapOut"
+  | "curveLpMigrate";
 
 type BaseIntentRequest = {
   fromAddress: string;
@@ -217,6 +220,24 @@ export type YscvxCrvLpMigrateIntentRequest = BaseIntentRequest & {
   outputToken: string;
 };
 
+export type CurveLpZapInIntentRequest = BaseIntentRequest & {
+  intent: "curveLpZapIn";
+  inputToken: string;
+  outputToken: string;
+};
+
+export type CurveLpZapOutIntentRequest = BaseIntentRequest & {
+  intent: "curveLpZapOut";
+  inputToken: string;
+  outputToken: string;
+};
+
+export type CurveLpMigrateIntentRequest = BaseIntentRequest & {
+  intent: "curveLpMigrate";
+  inputToken: string;
+  outputToken: string;
+};
+
 export type EnsoIntentRequest =
   | PlainTokenSwapIntentRequest
   | YldVaultZapInIntentRequest
@@ -239,7 +260,10 @@ export type EnsoIntentRequest =
   | LegacyMorphoZapInIntentRequest
   | YscvxCrvLpZapInIntentRequest
   | YscvxCrvLpZapOutIntentRequest
-  | YscvxCrvLpMigrateIntentRequest;
+  | YscvxCrvLpMigrateIntentRequest
+  | CurveLpZapInIntentRequest
+  | CurveLpZapOutIntentRequest
+  | CurveLpMigrateIntentRequest;
 
 export type YldVaultToVaultIntentName =
   | YldVaultToVaultIntentRequest["intent"]
@@ -299,6 +323,9 @@ const INTENT_TX_TARGET_ALLOWLIST: Record<EnsoIntentName, readonly string[]> = {
   yscvxCrvLpZapIn: COMMON_INTENT_TX_TARGETS,
   yscvxCrvLpZapOut: COMMON_INTENT_TX_TARGETS,
   yscvxCrvLpMigrate: COMMON_INTENT_TX_TARGETS,
+  curveLpZapIn: COMMON_INTENT_TX_TARGETS,
+  curveLpZapOut: COMMON_INTENT_TX_TARGETS,
+  curveLpMigrate: COMMON_INTENT_TX_TARGETS,
 };
 const INTENT_CALLDATA_SELECTOR_ALLOWLIST: Record<EnsoIntentName, readonly `0x${string}`[]> = {
   plainTokenSwap: COMMON_INTENT_CALLDATA_SELECTORS,
@@ -324,6 +351,9 @@ const INTENT_CALLDATA_SELECTOR_ALLOWLIST: Record<EnsoIntentName, readonly `0x${s
   yscvxCrvLpZapIn: SERVER_BUNDLE_CALLDATA_SELECTORS,
   yscvxCrvLpZapOut: SERVER_BUNDLE_CALLDATA_SELECTORS,
   yscvxCrvLpMigrate: SERVER_BUNDLE_CALLDATA_SELECTORS,
+  curveLpZapIn: SERVER_BUNDLE_CALLDATA_SELECTORS,
+  curveLpZapOut: SERVER_BUNDLE_CALLDATA_SELECTORS,
+  curveLpMigrate: SERVER_BUNDLE_CALLDATA_SELECTORS,
 };
 
 function assertOnlyIntentFields(
@@ -674,6 +704,39 @@ function assertYscvxCrvLpMigrate(request: Record<string, unknown>): asserts requ
   }
 }
 
+function assertCurveLpZapIn(request: Record<string, unknown>): asserts request is CurveLpZapInIntentRequest {
+  assertBaseIntentFields(request, { requireSlippage: true });
+  assertTokenAddress(request.inputToken, "inputToken");
+  assertAddress(request.outputToken, "outputToken");
+  if (normalizeAddress(request.inputToken) === normalizeAddress(request.outputToken)) {
+    failValidation("inputToken and outputToken must be different");
+  }
+  if (normalizeAddress(request.inputToken) === LEGACY_MORPHO.toLowerCase()) {
+    failValidation("inputToken must use a legacy MORPHO intent");
+  }
+}
+
+function assertCurveLpZapOut(request: Record<string, unknown>): asserts request is CurveLpZapOutIntentRequest {
+  assertBaseIntentFields(request, { requireSlippage: true });
+  assertAddress(request.inputToken, "inputToken");
+  assertTokenAddress(request.outputToken, "outputToken");
+  if (normalizeAddress(request.inputToken) === normalizeAddress(request.outputToken)) {
+    failValidation("inputToken and outputToken must be different");
+  }
+  if (normalizeAddress(request.outputToken) === LEGACY_MORPHO.toLowerCase()) {
+    failValidation("outputToken must use a legacy MORPHO intent");
+  }
+}
+
+function assertCurveLpMigrate(request: Record<string, unknown>): asserts request is CurveLpMigrateIntentRequest {
+  assertBaseIntentFields(request, { requireSlippage: true });
+  assertAddress(request.inputToken, "inputToken");
+  assertAddress(request.outputToken, "outputToken");
+  if (normalizeAddress(request.inputToken) === normalizeAddress(request.outputToken)) {
+    failValidation("inputToken and outputToken must be different");
+  }
+}
+
 export function assertValidEnsoIntentRequest(value: unknown): asserts value is EnsoIntentRequest {
   if (!isRecord(value)) {
     failValidation("Intent request body must be an object");
@@ -770,6 +833,18 @@ export function assertValidEnsoIntentRequest(value: unknown): asserts value is E
     case "yscvxCrvLpMigrate":
       assertOnlyIntentFields(value, ["inputToken", "outputToken"]);
       assertYscvxCrvLpMigrate(value);
+      return;
+    case "curveLpZapIn":
+      assertOnlyIntentFields(value, ["inputToken", "outputToken"]);
+      assertCurveLpZapIn(value);
+      return;
+    case "curveLpZapOut":
+      assertOnlyIntentFields(value, ["inputToken", "outputToken"]);
+      assertCurveLpZapOut(value);
+      return;
+    case "curveLpMigrate":
+      assertOnlyIntentFields(value, ["inputToken", "outputToken"]);
+      assertCurveLpMigrate(value);
       return;
     default:
       failValidation("Unknown Enso intent");
@@ -959,6 +1034,9 @@ function getIntentInputToken(request: EnsoIntentRequest): string {
     case "yscvxCrvLpZapIn":
     case "yscvxCrvLpZapOut":
     case "yscvxCrvLpMigrate":
+    case "curveLpZapIn":
+    case "curveLpZapOut":
+    case "curveLpMigrate":
       return request.inputToken;
     case "legacyMorphoWrap":
     case "legacyMorphoZapIn":
@@ -987,6 +1065,9 @@ function getIntentOutputToken(request: EnsoIntentRequest): string | undefined {
     case "yscvxCrvLpZapIn":
     case "yscvxCrvLpZapOut":
     case "yscvxCrvLpMigrate":
+    case "curveLpZapIn":
+    case "curveLpZapOut":
+    case "curveLpMigrate":
       return request.outputToken;
     case "yldVaultToVault":
     case "yldVaultToPxCvxVault":

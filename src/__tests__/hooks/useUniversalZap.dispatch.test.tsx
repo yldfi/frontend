@@ -31,6 +31,10 @@ import {
   fetchYscvxCrvLpMigrateRoute,
   fetchYscvxCrvLpZapInRoute,
   fetchYscvxCrvLpZapOutRoute,
+  fetchCurveLpMigrateRoute,
+  fetchCurveLpZapInRoute,
+  fetchCurveLpZapOutRoute,
+  fetchVerifiedCurveLpTarget,
   fetchZapInRoute,
   fetchZapOutRoute,
 } from "@/lib/enso";
@@ -89,6 +93,10 @@ vi.mock("@/lib/enso", async (importOriginal) => {
     fetchYscvxCrvLpZapInRoute: notStubbed(),
     fetchYscvxCrvLpZapOutRoute: notStubbed(),
     fetchYscvxCrvLpMigrateRoute: notStubbed(),
+    fetchCurveLpZapInRoute: notStubbed(),
+    fetchCurveLpZapOutRoute: notStubbed(),
+    fetchCurveLpMigrateRoute: notStubbed(),
+    fetchVerifiedCurveLpTarget: vi.fn(async () => null),
   };
 });
 
@@ -145,6 +153,9 @@ const BUILDERS = {
   fetchYscvxCrvLpZapInRoute: vi.mocked(fetchYscvxCrvLpZapInRoute),
   fetchYscvxCrvLpZapOutRoute: vi.mocked(fetchYscvxCrvLpZapOutRoute),
   fetchYscvxCrvLpMigrateRoute: vi.mocked(fetchYscvxCrvLpMigrateRoute),
+  fetchCurveLpZapInRoute: vi.mocked(fetchCurveLpZapInRoute),
+  fetchCurveLpZapOutRoute: vi.mocked(fetchCurveLpZapOutRoute),
+  fetchCurveLpMigrateRoute: vi.mocked(fetchCurveLpMigrateRoute),
 };
 
 function expectOnlyBuilder(name: keyof typeof BUILDERS) {
@@ -249,5 +260,97 @@ describe("useUniversalZap dispatch table", () => {
   it("Curve yscvxCRV/CRV LP → Stake DAO vault uses the 1:1 LP migrate builder", async () => {
     await runQuote(YSCVX_LP, STAKEDAO_LP, "1000");
     expectOnlyBuilder("fetchYscvxCrvLpMigrateRoute");
+  });
+
+  it("USDC → verified generic Curve Stake DAO vault uses fetchCurveLpZapInRoute", async () => {
+    const genericSd = token("0xD4467fBCBd3511112D2FD1af667E745D4987C8eb", "sd-crvUSDUSDC", 18, "defi");
+    vi.mocked(fetchVerifiedCurveLpTarget).mockImplementation(async (addr) =>
+      addr.toLowerCase() === genericSd.address.toLowerCase()
+        ? {
+            address: genericSd.address as `0x${string}`,
+            kind: "erc4626",
+            protocol: "Stake DAO",
+            lpToken: "0x4DEcE678ceceb27446b35C672dC7d61F30bAD69E",
+            pool: "0x4DEcE678ceceb27446b35C672dC7d61F30bAD69E",
+            isOneToOne: true,
+            poolVariant: "legacy",
+            coins: [USDC_ADDRESS as `0x${string}`, "0xf939E0A03FB07F59A73314E73794Be0E57ac1b4E"],
+            coinDecimals: [6, 18],
+            supportsBalancedZap: true,
+            symbol: "sd-crvUSDUSDC",
+            name: "Stake DAO crvUSD/USDC Vault",
+          }
+        : null,
+    );
+    await runQuote(USDC, genericSd, "100");
+    expectOnlyBuilder("fetchCurveLpZapInRoute");
+  });
+
+  it("verified generic Curve Convex token → USDC uses fetchCurveLpZapOutRoute", async () => {
+    const genericCvx = token("0x75A2F59eC37c18962c53b0244D60B53f749DF25E", "cvxcrvUSDUSDC", 18, "defi");
+    vi.mocked(fetchVerifiedCurveLpTarget).mockImplementation(async (addr) =>
+      addr.toLowerCase() === genericCvx.address.toLowerCase()
+        ? {
+            address: genericCvx.address as `0x${string}`,
+            kind: "convex",
+            protocol: "Convex",
+            lpToken: "0x4DEcE678ceceb27446b35C672dC7d61F30bAD69E",
+            pool: "0x4DEcE678ceceb27446b35C672dC7d61F30bAD69E",
+            convexPid: 182,
+            isOneToOne: true,
+            poolVariant: "legacy",
+            coins: [USDC_ADDRESS as `0x${string}`, "0xf939E0A03FB07F59A73314E73794Be0E57ac1b4E"],
+            coinDecimals: [6, 18],
+            supportsBalancedZap: true,
+            symbol: "cvxcrvUSDUSDC",
+            name: "Convex crvUSD/USDC",
+          }
+        : null,
+    );
+    await runQuote(genericCvx, USDC, "100");
+    expectOnlyBuilder("fetchCurveLpZapOutRoute");
+  });
+
+  it("verified generic Curve Stake DAO → Convex (same LP) uses fetchCurveLpMigrateRoute", async () => {
+    const genericSd = token("0xD4467fBCBd3511112D2FD1af667E745D4987C8eb", "sd-crvUSDUSDC", 18, "defi");
+    const genericCvx = token("0x75A2F59eC37c18962c53b0244D60B53f749DF25E", "cvxcrvUSDUSDC", 18, "defi");
+    vi.mocked(fetchVerifiedCurveLpTarget).mockImplementation(async (addr) => {
+      if (addr.toLowerCase() === genericSd.address.toLowerCase()) {
+        return {
+          address: genericSd.address as `0x${string}`,
+          kind: "erc4626",
+          protocol: "Stake DAO",
+          lpToken: "0x4DEcE678ceceb27446b35C672dC7d61F30bAD69E",
+          pool: "0x4DEcE678ceceb27446b35C672dC7d61F30bAD69E",
+          isOneToOne: true,
+          poolVariant: "legacy",
+          coins: [USDC_ADDRESS as `0x${string}`, "0xf939E0A03FB07F59A73314E73794Be0E57ac1b4E"],
+          coinDecimals: [6, 18],
+          supportsBalancedZap: true,
+          symbol: "sd-crvUSDUSDC",
+          name: "Stake DAO crvUSD/USDC Vault",
+        };
+      }
+      if (addr.toLowerCase() === genericCvx.address.toLowerCase()) {
+        return {
+          address: genericCvx.address as `0x${string}`,
+          kind: "convex",
+          protocol: "Convex",
+          lpToken: "0x4DEcE678ceceb27446b35C672dC7d61F30bAD69E",
+          pool: "0x4DEcE678ceceb27446b35C672dC7d61F30bAD69E",
+          convexPid: 182,
+          isOneToOne: true,
+          poolVariant: "legacy",
+          coins: [USDC_ADDRESS as `0x${string}`, "0xf939E0A03FB07F59A73314E73794Be0E57ac1b4E"],
+          coinDecimals: [6, 18],
+          supportsBalancedZap: true,
+          symbol: "cvxcrvUSDUSDC",
+          name: "Convex crvUSD/USDC",
+        };
+      }
+      return null;
+    });
+    await runQuote(genericSd, genericCvx, "100");
+    expectOnlyBuilder("fetchCurveLpMigrateRoute");
   });
 });

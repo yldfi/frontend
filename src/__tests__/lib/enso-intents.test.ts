@@ -1085,4 +1085,53 @@ describe("yscvxCRV/CRV LP and gauge intents", () => {
       }),
     ).toThrow("different");
   });
+
+  it("validates generalized curveLpZapIn, curveLpZapOut, and curveLpMigrate intents", () => {
+    const CRVUSD_USDC_LP = "0x4DEcE678ceceb27446b35C672dC7d61F30bAD69E";
+    const CRVUSD_USDC_SD = "0xD4467fBCBd3511112D2FD1af667E745D4987C8eb";
+
+    expect(() =>
+      assertValidEnsoIntentRequest({
+        intent: "curveLpZapIn",
+        fromAddress: USER,
+        inputToken: TOKENS.CRV,
+        outputToken: CRVUSD_USDC_SD,
+        amountIn: ONE_ETHER,
+        slippage: "100",
+      }),
+    ).not.toThrow();
+
+    expect(() =>
+      assertValidEnsoIntentRequest({
+        intent: "curveLpZapOut",
+        fromAddress: USER,
+        inputToken: CRVUSD_USDC_SD,
+        outputToken: TOKENS.CRV,
+        amountIn: ONE_ETHER,
+        slippage: "100",
+      }),
+    ).not.toThrow();
+
+    expect(() =>
+      assertValidEnsoIntentRequest({
+        intent: "curveLpMigrate",
+        fromAddress: USER,
+        inputToken: CRVUSD_USDC_LP,
+        outputToken: CRVUSD_USDC_SD,
+        amountIn: ONE_ETHER,
+        slippage: "100",
+      }),
+    ).not.toThrow();
+
+    expect(() =>
+      assertValidEnsoIntentRequest({
+        intent: "curveLpMigrate",
+        fromAddress: USER,
+        inputToken: CRVUSD_USDC_SD,
+        outputToken: CRVUSD_USDC_SD,
+        amountIn: ONE_ETHER,
+        slippage: "100",
+      }),
+    ).toThrow("different");
+  });
 });
