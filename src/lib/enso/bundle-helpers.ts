@@ -306,6 +306,7 @@ export function createRouteStep(step: RouteTraceStep): RouteStep {
   return {
     tokenSymbol: step.tokenSymbol ?? getTokenSymbol(step.tokenAddress),
     tokenAddress: step.tokenAddress,
+    outputTokenSymbol: step.outputTokenSymbol,
     amount: step.amount === undefined ? undefined : formatRouteAmount(step.amount, step.tokenAddress),
     rawAmount,
     action: step.action,

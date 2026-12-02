@@ -9,7 +9,7 @@
  */
 
 import { useState } from "react";
-import { ExternalLink } from "lucide-react";
+import { ArrowRight, ExternalLink } from "lucide-react";
 import type { RouteInfo, RouteStep } from "@/types/enso";
 import { VAULTS, YSCVXCRV_LP_TARGETS } from "@/config/vaults";
 
@@ -81,6 +81,7 @@ const PROTOCOL_STYLES: Record<string, string> = {
   Enso: "text-[var(--foreground)]",
   Curve: "text-[var(--foreground)]",
   Convex: "text-[var(--foreground)]",
+  "Stake DAO": "text-[var(--foreground)]",
   "yld": "text-[var(--foreground)]",
   Pirex: "text-[var(--foreground)]",
 };
@@ -152,6 +153,8 @@ const PROTOCOL_LINKS: Record<string, string> = {
   "yearn": "https://yearn.fi",
   "beefy": "https://beefy.com",
   "convex": "https://convexfinance.com",
+  "stake dao": "https://stakedao.org",
+  "stakedao": "https://stakedao.org",
   "tokemak": "https://tokemak.xyz",
   "pendle": "https://pendle.finance",
   "sommelier": "https://sommelier.finance",
@@ -272,6 +275,8 @@ const PROTOCOL_DISPLAY_NAMES: Record<string, string> = {
   "yearn": "Yearn",
   "beefy": "Beefy",
   "convex": "Convex",
+  "stake dao": "Stake DAO",
+  "stakedao": "Stake DAO",
   "tokemak": "Tokemak",
   "pendle": "Pendle",
   "sommelier": "Sommelier",
@@ -387,25 +392,46 @@ function TokenIcon({ symbol, size = 20 }: { symbol: string; size?: number }) {
 /**
  * Token display component (icon + name + optional amount)
  */
-function TokenDisplay({ symbol, amount }: { symbol: string; amount?: string }) {
+function TokenDisplay({
+  symbol,
+  amount,
+  outputSymbol,
+}: {
+  symbol: string;
+  amount?: string;
+  outputSymbol?: string;
+}) {
+  const showOutput =
+    Boolean(outputSymbol) &&
+    outputSymbol!.toLowerCase() !== symbol.toLowerCase();
+
   return (
-    <div className="flex items-center gap-2">
+    <div className="flex flex-wrap items-center gap-1.5">
       <TokenIcon symbol={symbol} size={18} />
       {amount && <span className="text-sm mono tabular-nums">{amount}</span>}
       <span className="text-sm font-medium">{symbol}</span>
+      {showOutput && outputSymbol && (
+        <>
+          <ArrowRight size={12} className="text-[var(--muted-foreground)] opacity-60 flex-shrink-0" />
+          <TokenIcon symbol={outputSymbol} size={16} />
+          <span className="text-sm font-medium">{outputSymbol}</span>
+        </>
+      )}
     </div>
   );
 }
 
 /**
- * Route step row component - compact timeline style with stacked layout
+ * Route step row component - compact numbered timeline style
  */
 function RouteStepRow({
   step,
+  stepNumber,
   isLast,
   previousStep,
 }: {
   step: RouteStep;
+  stepNumber?: number;
   isLast: boolean;
   previousStep?: RouteStep;
 }) {
@@ -426,18 +452,28 @@ function RouteStepRow({
 
   return (
     <div className="flex gap-2.5">
-      {/* Left side: dot */}
-      <div className="relative w-2 flex-shrink-0">
-        <div className="w-1.5 h-1.5 rounded-full bg-[var(--muted-foreground)]/60 mt-[7px]" />
+      {/* Left side: numbered badge or dot + connector */}
+      <div className="relative w-5 flex-shrink-0 flex flex-col items-center">
+        {stepNumber !== undefined ? (
+          <div className="w-[18px] h-[18px] rounded-full bg-[var(--muted)] text-[var(--muted-foreground)] text-[10px] font-medium mono flex items-center justify-center mt-[1px] z-10">
+            {stepNumber}
+          </div>
+        ) : (
+          <div className="w-1.5 h-1.5 rounded-full bg-[var(--muted-foreground)]/60 mt-[7px]" />
+        )}
         {!isLast && (
-          <div className="absolute left-[2.5px] top-[12px] bottom-[-8px] w-px bg-[var(--muted-foreground)]/30" />
+          <div className="w-px flex-1 bg-[var(--muted-foreground)]/25 my-0.5" />
         )}
       </div>
 
       {/* Right side: content - stacked layout */}
-      <div className={isLast ? "" : "pb-3"}>
-        {/* Token symbol and amount */}
-        <TokenDisplay symbol={step.tokenSymbol} amount={step.amount} />
+      <div className={isLast ? "min-w-0" : "pb-3 min-w-0"}>
+        {/* Token symbol(s) and amount */}
+        <TokenDisplay
+          symbol={step.tokenSymbol}
+          amount={step.amount}
+          outputSymbol={step.outputTokenSymbol}
+        />
         {/* Action and protocol on second line */}
         {(step.action || step.protocol) && (
           <div className="text-xs text-[var(--muted-foreground)] mt-0.5">
@@ -679,6 +715,7 @@ export function RouteDisplay({ routeInfo, inputSymbol, outputSymbol, inputAmount
           <RouteStepRow
             key={index}
             step={step}
+            stepNumber={stepsWithAmounts.length + closingLoanSteps.length > 1 ? index + 1 : undefined}
             previousStep={index > 0 ? stepsWithAmounts[index - 1] : undefined}
             isLast={!hasClosingLoan && !completionMessage && index === stepsWithAmounts.length - 1}
           />
@@ -687,6 +724,7 @@ export function RouteDisplay({ routeInfo, inputSymbol, outputSymbol, inputAmount
           <RouteStepRow
             key={`closing-${index}`}
             step={step}
+            stepNumber={stepsWithAmounts.length + index + 1}
             previousStep={index > 0 ? closingLoanSteps[index - 1] : stepsWithAmounts[stepsWithAmounts.length - 1]}
             isLast={index === closingLoanSteps.length - 1}
           />

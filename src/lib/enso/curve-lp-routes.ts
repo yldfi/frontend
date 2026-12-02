@@ -557,9 +557,10 @@ export async function fetchCurveLpZapInRoute(params: {
       steps.push(
         createRouteStep({
           tokenAddress: inputCoin,
+          outputTokenSymbol: target.kind === "lp" ? target.symbol : `${sym0}/${sym1}`,
           amount: amountInBig,
-          action: "Deposit",
-          description: `${getTokenSymbol(inputCoin)} into Curve ${sym0}/${sym1} pool`,
+          action: "Add Liquidity",
+          description: `to ${sym0}/${sym1} pool`,
           protocol: "Curve",
         }),
       );
@@ -580,9 +581,10 @@ export async function fetchCurveLpZapInRoute(params: {
       steps.push(
         createRouteStep({
           tokenAddress: inputCoin,
+          outputTokenSymbol: getTokenSymbol(otherCoin),
           amount: sellAmt,
           action: "Swap",
-          description: `${getTokenSymbol(inputCoin)} for ${getTokenSymbol(otherCoin)}`,
+          description: `for ${getTokenSymbol(otherCoin)}`,
           protocol: "Enso",
         }),
       );
@@ -615,11 +617,11 @@ export async function fetchCurveLpZapInRoute(params: {
           tokenAddress: target.lpToken,
           tokenSymbol: target.kind === "lp" ? target.symbol : `${sym0}/${sym1}`,
           amount: expectedLp,
-          action: "Deposit",
+          action: "Add Liquidity",
           description:
             keepAmt > 0n
-              ? `Balanced ${sym0} + ${sym1} into Curve pool`
-              : `${getTokenSymbol(otherCoin)} into Curve ${sym0}/${sym1} pool`,
+              ? `balanced ${sym0} + ${sym1}`
+              : `to ${sym0}/${sym1} pool`,
           protocol: "Curve",
         }),
       );
@@ -689,17 +691,18 @@ export async function fetchCurveLpZapInRoute(params: {
         createRouteStep({
           tokenAddress: params.inputToken,
           tokenSymbol: inputSymbol,
+          outputTokenSymbol: getTokenSymbol(heavyCoin),
           amount: amountInBig,
           action: "Swap",
-          description: `${inputSymbol} for ${getTokenSymbol(heavyCoin)}`,
+          description: `for ${getTokenSymbol(heavyCoin)}`,
           protocol: "Enso",
         }),
         createRouteStep({
           tokenAddress: target.lpToken,
           tokenSymbol: target.kind === "lp" ? target.symbol : `${sym0}/${sym1}`,
           amount: expectedLp,
-          action: "Deposit",
-          description: `${getTokenSymbol(heavyCoin)} into Curve ${sym0}/${sym1} pool`,
+          action: "Add Liquidity",
+          description: `to ${sym0}/${sym1} pool`,
           protocol: "Curve",
         }),
       );
@@ -738,25 +741,27 @@ export async function fetchCurveLpZapInRoute(params: {
         createRouteStep({
           tokenAddress: params.inputToken,
           tokenSymbol: inputSymbol,
+          outputTokenSymbol: sym0,
           amount: forCoin0,
           action: "Swap",
-          description: `${inputSymbol} for ${sym0}`,
+          description: `for ${sym0}`,
           protocol: "Enso",
         }),
         createRouteStep({
           tokenAddress: params.inputToken,
           tokenSymbol: inputSymbol,
+          outputTokenSymbol: sym1,
           amount: forCoin1,
           action: "Swap",
-          description: `${inputSymbol} for ${sym1}`,
+          description: `for ${sym1}`,
           protocol: "Enso",
         }),
         createRouteStep({
           tokenAddress: target.lpToken,
           tokenSymbol: target.kind === "lp" ? target.symbol : `${sym0}/${sym1}`,
           amount: expectedLp,
-          action: "Deposit",
-          description: `Balanced ${sym0} + ${sym1} into Curve pool`,
+          action: "Add Liquidity",
+          description: `balanced ${sym0} + ${sym1}`,
           protocol: "Curve",
         }),
       );
@@ -765,14 +770,18 @@ export async function fetchCurveLpZapInRoute(params: {
   }
 
   const expectedTargetOut = curveLpToTargetShares(expectedLp, targetPps);
+  const lpSymbol = target.kind === "lp" ? target.symbol : `${sym0}/${sym1}`;
+  const receiveDescription =
+    target.kind === "erc4626" || target.kind === "yearn-v2" ? "vault shares" : "tokens";
   if (target.kind !== "lp") {
     steps.push(
       createRouteStep({
-        tokenAddress: target.address,
-        tokenSymbol: target.symbol,
-        amount: expectedTargetOut,
+        tokenAddress: target.lpToken,
+        tokenSymbol: lpSymbol,
+        outputTokenSymbol: target.symbol,
+        amount: expectedLp,
         action: "Deposit",
-        description: `LP into ${target.name}`,
+        description: `into ${target.symbol}`,
         protocol: target.protocol,
       }),
     );
@@ -783,7 +792,7 @@ export async function fetchCurveLpZapInRoute(params: {
       tokenSymbol: target.symbol,
       amount: expectedTargetOut,
       action: "Receive",
-      description: `${target.symbol} tokens`,
+      description: receiveDescription,
       protocol: target.protocol,
     }),
   );
@@ -877,13 +886,18 @@ export async function fetchCurveLpZapOutRoute(params: {
 
   const lpRef = appendUnwrapGenericTargetToLp(actions, source, params.amountIn);
   if (source.kind !== "lp") {
+    const zapOutLpSymbol =
+      source.coins.length === 2
+        ? `${getTokenSymbol(source.coins[0])}/${getTokenSymbol(source.coins[1])}`
+        : "Curve LP";
     steps.push(
       createRouteStep({
         tokenAddress: source.address,
         tokenSymbol: source.symbol,
+        outputTokenSymbol: zapOutLpSymbol,
         amount: amountInBig,
-        action: "Exit",
-        description: `Unwrap ${source.symbol} to Curve LP`,
+        action: "Withdraw",
+        description: `to ${zapOutLpSymbol}`,
         protocol: source.protocol,
       }),
     );
@@ -919,9 +933,10 @@ export async function fetchCurveLpZapOutRoute(params: {
   steps.push(
     createRouteStep({
       tokenAddress: source.lpToken,
+      outputTokenSymbol: heavySymbol,
       amount: expectedLp,
-      action: "Exit",
-      description: `Remove LP as ${heavySymbol}`,
+      action: "Remove Liquidity",
+      description: `for ${heavySymbol}`,
       protocol: "Curve",
     }),
   );
@@ -966,9 +981,10 @@ export async function fetchCurveLpZapOutRoute(params: {
     steps.push(
       createRouteStep({
         tokenAddress: heavyCoin,
+        outputTokenSymbol: outputSymbol,
         amount: expectedCoinOut,
         action: "Swap",
-        description: `${heavySymbol} for ${outputSymbol}`,
+        description: `for ${outputSymbol}`,
         protocol: "Enso",
       }),
     );
@@ -980,7 +996,7 @@ export async function fetchCurveLpZapOutRoute(params: {
       tokenSymbol: outputSymbol,
       amount: expectedFinalOut,
       action: "Receive",
-      description: `${outputSymbol} tokens`,
+      description: "tokens",
       protocol: finalProtocol,
     }),
   );
@@ -1068,6 +1084,15 @@ export async function fetchCurveLpMigrateRoute(params: {
   const actions: EnsoBundleAction[] = [];
   const steps: RouteStep[] = [];
 
+  const migrateLpSymbol =
+    source.kind === "lp"
+      ? source.symbol
+      : target.kind === "lp"
+        ? target.symbol
+        : target.coins.length === 2
+          ? `${getTokenSymbol(target.coins[0])}/${getTokenSymbol(target.coins[1])}`
+          : "Curve LP";
+
   if (source.kind === "lp") {
     if (target.kind === "curve-gauge") {
       pushSafeApprove(actions, target.lpToken, target.address, params.amountIn);
@@ -1124,9 +1149,10 @@ export async function fetchCurveLpMigrateRoute(params: {
       createRouteStep({
         tokenAddress: source.address,
         tokenSymbol: source.symbol,
+        outputTokenSymbol: migrateLpSymbol,
         amount: amountInBig,
-        action: "Exit",
-        description: `Unwrap ${source.symbol} to Curve LP`,
+        action: "Withdraw",
+        description: `to ${migrateLpSymbol}`,
         protocol: source.protocol,
       }),
     );
@@ -1138,14 +1164,17 @@ export async function fetchCurveLpMigrateRoute(params: {
     }
   }
 
+  const migrateReceiveDescription =
+    target.kind === "erc4626" || target.kind === "yearn-v2" ? "vault shares" : "tokens";
   if (target.kind !== "lp") {
     steps.push(
       createRouteStep({
-        tokenAddress: target.address,
-        tokenSymbol: target.symbol,
-        amount: expectedOut,
+        tokenAddress: target.lpToken,
+        tokenSymbol: migrateLpSymbol,
+        outputTokenSymbol: target.symbol,
+        amount: expectedLp,
         action: "Deposit",
-        description: `LP into ${target.name}`,
+        description: `into ${target.symbol}`,
         protocol: target.protocol,
       }),
     );
@@ -1156,7 +1185,7 @@ export async function fetchCurveLpMigrateRoute(params: {
       tokenSymbol: target.symbol,
       amount: expectedOut,
       action: "Receive",
-      description: `${target.symbol} tokens`,
+      description: migrateReceiveDescription,
       protocol: target.protocol,
     }),
   );

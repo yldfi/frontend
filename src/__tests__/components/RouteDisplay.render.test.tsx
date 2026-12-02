@@ -271,4 +271,44 @@ describe("RouteDisplay rendering", () => {
 
     expect(container.textContent).toContain("Deposit into yld vault");
   });
+
+  it("renders Curve LP to Stake DAO vault cleanly with linked protocol and no duplicate text", () => {
+    const { container } = render(
+      <RouteDisplay
+        routeInfo={{
+          steps: [
+            {
+              tokenSymbol: "yscvxCRV/CRV",
+              amount: "361.4584",
+              action: "Deposit",
+              description: "into sd-yscvxCRVLP-vault",
+              protocol: "Stake DAO",
+            },
+            {
+              tokenSymbol: "sd-yscvxCRVLP-vault",
+              amount: "361.4584",
+              action: "Receive",
+              description: "vault shares",
+              protocol: "Stake DAO",
+            },
+          ],
+        }}
+      />,
+    );
+
+    expect(container.textContent).toContain("361.4584yscvxCRV/CRV");
+    expect(container.textContent).toContain("Deposit into sd-yscvxCRVLP-vault via Stake DAO");
+    expect(container.textContent).toContain("361.4584sd-yscvxCRVLP-vault");
+    expect(container.textContent).toContain("Receive vault shares");
+    expect(container.textContent?.match(/Stake DAO/g)).toHaveLength(1);
+    expect(screen.getByRole("link", { name: "Stake DAO" }).getAttribute("href")).toBe(
+      "https://stakedao.org",
+    );
+    expect(screen.getByAltText("yscvxCRV/CRV").getAttribute("src")).toBe(
+      "/tokens/yscvxcrv-crv-lp.png",
+    );
+    expect(screen.getByAltText("sd-yscvxCRVLP-vault").getAttribute("src")).toBe(
+      "/tokens/yscvxcrv-crv-stakedao.png",
+    );
+  });
 });

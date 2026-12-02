@@ -520,4 +520,29 @@ describe("yscvxCRV/CRV LP Option B bundle builders", () => {
     ).toBe(true);
     expect(res.amountsOut[YSCVXCRV_LP.CONVEX_TOKEN.toLowerCase()]).toBe(amountIn);
   });
+
+  it("emits LP as the deposit input step and clean vault shares receive step on LP -> Stake DAO", async () => {
+    const amountIn = (361n * SCALE).toString();
+    const res = await fetchYscvxCrvLpMigrateRoute({
+      fromAddress: USER,
+      inputToken: YSCVXCRV_LP.POOL,
+      outputToken: YSCVXCRV_LP.STAKEDAO_VAULT,
+      amountIn,
+      slippage: "100",
+    });
+
+    expect(res.routeInfo.steps).toHaveLength(2);
+    expect(res.routeInfo.steps?.[0]).toMatchObject({
+      tokenSymbol: "yscvxCRV/CRV",
+      action: "Deposit",
+      description: "into sd-yscvxCRVLP-vault",
+      protocol: "Stake DAO",
+    });
+    expect(res.routeInfo.steps?.[1]).toMatchObject({
+      tokenSymbol: "sd-yscvxCRVLP-vault",
+      action: "Receive",
+      description: "vault shares",
+      protocol: "Stake DAO",
+    });
+  });
 });
