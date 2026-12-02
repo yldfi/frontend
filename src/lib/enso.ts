@@ -90,6 +90,27 @@ export {
   requiresCustomZapRoute,
 } from "./enso/yld-vault-zaps";
 export {
+  calcBalancedSplit,
+  calcExpectedLpMint,
+  calcExpectedWithdrawOneCoin,
+  computeYscvxCrvLpUsdPrice,
+  heavierCoinIndex,
+  lpToTargetShares,
+  quoteCurveCvxCrvToCrv,
+  quoteCurveCvxCrvToYscvxCrvBatch,
+  quoteMaverickCrvToYscvxCrvBatch,
+  readGasCostPerUnitYscvxCrv,
+  readTargetLpPricePerShare,
+  readYscvxCrvPoolState,
+  selectCrvToYscvxCrvSplit,
+  targetSharesToLp,
+} from "./enso/yscvxcrv-lp-pool";
+export {
+  fetchYscvxCrvLpMigrateRoute,
+  fetchYscvxCrvLpZapInRoute,
+  fetchYscvxCrvLpZapOutRoute,
+} from "./enso/yscvxcrv-lp-routes";
+export {
   fetchAnyFromBeefyRoute,
   fetchAnyFromErc4626ExternalVaultRoute,
   fetchAnyFromUCrvRoute,

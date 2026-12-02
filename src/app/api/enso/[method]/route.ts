@@ -187,6 +187,9 @@ export async function POST(
           fetchSpecialTokenToIlliquidRoute,
           fetchYldVaultToExternalVaultRoute,
           fetchYldVaultToIlliquidRoute,
+          fetchYscvxCrvLpMigrateRoute,
+          fetchYscvxCrvLpZapInRoute,
+          fetchYscvxCrvLpZapOutRoute,
           fetchZapInRoute,
           fetchZapOutRoute,
           fetchVaultToVaultRoute,
@@ -472,6 +475,39 @@ export async function POST(
               amountIn: body.amountIn,
               slippage: body.slippage,
               underlyingToken: vault.assetAddress,
+            });
+            return respond(bundle);
+          }
+
+          case "yscvxCrvLpZapIn": {
+            const bundle = await fetchYscvxCrvLpZapInRoute({
+              fromAddress: body.fromAddress,
+              inputToken: body.inputToken,
+              outputToken: body.outputToken,
+              amountIn: body.amountIn,
+              slippage: body.slippage,
+            });
+            return respond(bundle);
+          }
+
+          case "yscvxCrvLpZapOut": {
+            const bundle = await fetchYscvxCrvLpZapOutRoute({
+              fromAddress: body.fromAddress,
+              inputToken: body.inputToken,
+              outputToken: body.outputToken,
+              amountIn: body.amountIn,
+              slippage: body.slippage,
+            });
+            return respond(bundle);
+          }
+
+          case "yscvxCrvLpMigrate": {
+            const bundle = await fetchYscvxCrvLpMigrateRoute({
+              fromAddress: body.fromAddress,
+              inputToken: body.inputToken,
+              outputToken: body.outputToken,
+              amountIn: body.amountIn,
+              slippage: body.slippage,
             });
             return respond(bundle);
           }

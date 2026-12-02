@@ -1,6 +1,6 @@
 import type { EnsoToken } from "@/types/enso";
 import { WETH_ADDRESS, CRVUSD_ADDRESS, YVUSDC1_ADDRESS } from "@/config/addresses";
-import { TOKENS, VAULTS, VAULT_ADDRESSES, CURVE_SAVINGS } from "@/config/vaults";
+import { TOKENS, VAULTS, VAULT_ADDRESSES, CURVE_SAVINGS, YSCVXCRV_LP_TARGETS } from "@/config/vaults";
 import {
   CVXCRV_ADDRESS,
   ETH_ADDRESS,
@@ -175,6 +175,16 @@ export const CUSTOM_TOKENS: EnsoToken[] = [
     logoURI: "/tokens/yearn-v3.svg",
     type: "defi",
   },
+  // Curve yscvxCRV/CRV LP & gauge/vault wrappers
+  ...Object.values(YSCVXCRV_LP_TARGETS).map((target) => ({
+    address: target.address,
+    chainId: 1,
+    name: target.name,
+    symbol: target.symbol,
+    decimals: 18,
+    logoURI: target.logoURI,
+    type: "defi" as const,
+  })),
   // yld vault tokens - from centralized config
   ...Object.values(VAULTS).map((vault) => ({
     address: vault.address,

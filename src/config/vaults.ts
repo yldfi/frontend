@@ -12,6 +12,7 @@ import { USDC_ADDRESS, YVUSDC1_ADDRESS } from "@/config/addresses";
 
 // Token addresses
 export const TOKENS = {
+  CRV: "0xD533a949740bb3306d119CC777fa900bA034cd52" as const,
   CVX: "0x4e3FBD56CD56c3e72c1403e103b45Db9da5B9D2B" as const,
   CVXCRV: "0x62B9c7356A2Dc64a1969e19C23e4f579F9810Aa7" as const,
   STKCVXCRV: "0xaa0C3f5F7DFD688C6E646F66CD2a6B66ACdbE434" as const,
@@ -546,4 +547,108 @@ export function getParentVault(strategyAddress: string): VaultConfig | undefined
   return Object.values(VAULTS).find(
     (v) => v.type === "vault" && v.underlyingStrategy?.toLowerCase() === normalized
   );
+}
+
+// ============================================================================
+// Curve yscvxCRV/CRV LP & Gauge/Vault Wrappers
+// Enso's default /route deposits single-sided CRV into this imbalanced pool
+// (96%+ yscvxCRV / <4% CRV), losing up to 33-50% to backrun arbitrage.
+// All 5 tokens below route through balanced Option B bundles instead.
+// ============================================================================
+
+export const YSCVXCRV_LP = {
+  /** Curve StableSwap-NG yscvxCRV/CRV pool & LP token (coin0=CRV, coin1=yscvxCRV). */
+  POOL: "0x3e6751c4Be3850bA5b4231339B3F3D3DB6D2FD74" as const,
+  CRV: TOKENS.CRV,
+  YSCVXCRV: VAULT_ADDRESSES.YSCVXCRV,
+  /** Curve cvxCRV/CRV StableSwap-NG pool (coin0=CRV, coin1=cvxCRV). */
+  CURVE_CVXCRV_POOL: "0x971add32Ea87f10bD192671630be3BE8A11b8623" as const,
+  /** Maverick V2 kind-15 yscvxCRV/CRV pool (tokenA=yscvxCRV, tokenB=CRV). */
+  MAVERICK_POOL: "0x57d292957f61C5761faDB16AA7A8244954b89ac0" as const,
+  MAVERICK_ROUTER: "0x62e31802c6145A2D5E842EeD8efe01fC224422fA" as const,
+  MAVERICK_QUOTER: "0xb40AfdB85a07f37aE217E7D6462e609900dD8D7A" as const,
+  /** 1:1 Curve LiquidityGaugeV6 over the LP token. */
+  CURVE_GAUGE: "0x3a1EdF12445b3329485C486467Fa0789dd3C01bC" as const,
+  /** 1:1 ERC-4626 Stake DAO RewardVault over the LP token. */
+  STAKEDAO_VAULT: "0xC87536F09b250D9cC06F48e7F3B68A1229A18eA1" as const,
+  /** 1:1 Convex DepositToken minted by Convex Booster pid 599. */
+  CONVEX_TOKEN: "0xdCDCfA3755be70c6CA463765b7346fe2CE036aaB" as const,
+  CONVEX_BOOSTER: "0xF403C135812408BFbE8713b5A23a04b3D48AAE31" as const,
+  CONVEX_PID: 599,
+  /** Yearn V2 Factory yVault (0.4.6) over the LP token (dynamic pricePerShare). */
+  YEARN_VAULT: "0x88032723E66407a7c94B470f0047Db484F02Fc68" as const,
+} as const;
+
+export type YscvxCrvLpTargetKind =
+  | "lp"
+  | "curve-gauge"
+  | "erc4626"
+  | "convex"
+  | "yearn-v2";
+
+export interface YscvxCrvLpTargetConfig {
+  address: `0x${string}`;
+  symbol: string;
+  name: string;
+  protocol: string;
+  kind: YscvxCrvLpTargetKind;
+  logoURI: string;
+  /** True when 1 share is guaranteed 1:1 with the underlying Curve LP. */
+  isOneToOne: boolean;
+}
+
+export const YSCVXCRV_LP_TARGETS: Record<string, YscvxCrvLpTargetConfig> = {
+  [YSCVXCRV_LP.POOL.toLowerCase()]: {
+    address: YSCVXCRV_LP.POOL,
+    symbol: "yscvxCRV/CRV",
+    name: "Curve yscvxCRV/CRV LP",
+    protocol: "Curve",
+    kind: "lp",
+    logoURI: "/tokens/yscvxcrv-crv-lp.png",
+    isOneToOne: true,
+  },
+  [YSCVXCRV_LP.CURVE_GAUGE.toLowerCase()]: {
+    address: YSCVXCRV_LP.CURVE_GAUGE,
+    symbol: "yscvxCRVLP-gauge",
+    name: "Curve.fi yscvxCRVLP Gauge Deposit",
+    protocol: "Curve",
+    kind: "curve-gauge",
+    logoURI: "/tokens/yscvxcrv-crv-curve-gauge.png",
+    isOneToOne: true,
+  },
+  [YSCVXCRV_LP.STAKEDAO_VAULT.toLowerCase()]: {
+    address: YSCVXCRV_LP.STAKEDAO_VAULT,
+    symbol: "sd-yscvxCRVLP-vault",
+    name: "Stake DAO yscvxCRV/CRV Vault",
+    protocol: "Stake DAO",
+    kind: "erc4626",
+    logoURI: "/tokens/yscvxcrv-crv-stakedao.png",
+    isOneToOne: true,
+  },
+  [YSCVXCRV_LP.CONVEX_TOKEN.toLowerCase()]: {
+    address: YSCVXCRV_LP.CONVEX_TOKEN,
+    symbol: "cvxyscvxCRVLP",
+    name: "yscvxCRV/CRV Convex Deposit",
+    protocol: "Convex",
+    kind: "convex",
+    logoURI: "/tokens/yscvxcrv-crv-convex.png",
+    isOneToOne: true,
+  },
+  [YSCVXCRV_LP.YEARN_VAULT.toLowerCase()]: {
+    address: YSCVXCRV_LP.YEARN_VAULT,
+    symbol: "yvCurve-yscvxCRVLP-f",
+    name: "Curve yscvxCRVLP Factory yVault",
+    protocol: "Yearn",
+    kind: "yearn-v2",
+    logoURI: "/tokens/yscvxcrv-crv-yearn.png",
+    isOneToOne: false,
+  },
+};
+
+export function getYscvxCrvLpTarget(address: string): YscvxCrvLpTargetConfig | undefined {
+  return YSCVXCRV_LP_TARGETS[address.toLowerCase()];
+}
+
+export function isYscvxCrvLpToken(address: string): boolean {
+  return getYscvxCrvLpTarget(address) !== undefined;
 }

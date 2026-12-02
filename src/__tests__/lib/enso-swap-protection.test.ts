@@ -51,16 +51,45 @@ describe("Enso swap protection", () => {
     );
   });
 
-  it("requires positive minima on raw Curve and Pirex swaps", () => {
+  it("requires positive minima on raw Curve, Maverick, and Pirex swaps/liquidity", () => {
     expect(() => assertProtectedEnsoBundleActions([
       call("exchange", ["0", "1", "100", 90n]),
       call("exchange_multiple", [[], [], "100", "90"]),
       call("swap", ["0", "100", "90", "0", "1"]),
+      call("exactInputSingle", ["0x1", "0x2", false, "100", "90"]),
+      call("add_liquidity", [["100", "100"], "90", "0x1"]),
+      call("remove_liquidity_one_coin", ["100", "1", "90", "0x1"]),
     ])).not.toThrow();
 
     expect(() => assertProtectedEnsoBundleActions([
       call("exchange", ["0", "1", "100", "0"]),
     ])).toThrow("exchange minimum output must be greater than zero");
+
+    expect(() => assertProtectedEnsoBundleActions([
+      call("exactInputSingle", ["0x1", "0x2", false, "100", "0"]),
+    ])).toThrow("exactInputSingle minimum output must be greater than zero");
+
+    expect(() => assertProtectedEnsoBundleActions([
+      call("add_liquidity", [["100", "100"], "0", "0x1"]),
+    ])).toThrow("add_liquidity minimum output must be greater than zero");
+
+    expect(() => assertProtectedEnsoBundleActions([
+      call("remove_liquidity_one_coin", ["100", "1", "0", "0x1"]),
+    ])).toThrow("remove_liquidity_one_coin minimum output must be greater than zero");
+  });
+
+  it("rejects enso:balance with account or estimate to prevent Enso Shortcuts approvals", () => {
+    expect(() => assertProtectedEnsoBundleActions([{
+      protocol: "enso",
+      action: "balance",
+      args: { token: "0x1" },
+    }])).not.toThrow();
+
+    expect(() => assertProtectedEnsoBundleActions([{
+      protocol: "enso",
+      action: "balance",
+      args: { token: "0x1", account: "0x2", estimate: "100" },
+    }])).toThrow("unsafe Enso Shortcuts approval");
   });
 
   it("requires positive explicit minamountout guards", () => {

@@ -8,6 +8,9 @@ const RAW_SWAP_MIN_AMOUNT_INDEX: Readonly<Record<string, number>> = {
   exchange_underlying: 3,
   exchange_multiple: 3,
   swap: 2,
+  exactInputSingle: 4,
+  add_liquidity: 1,
+  remove_liquidity_one_coin: 2,
 };
 
 function fail(message: string): never {
@@ -139,6 +142,15 @@ export function assertProtectedEnsoBundleActions(actions: EnsoBundleAction[]): v
         !("useOutputOfCallAt" in action.args.amountOut)
       ) {
         fail(`actions[${index}].args.amountOut must reference a previous action output`);
+      }
+      return;
+    }
+
+    if (action.action === "balance") {
+      if (action.args.account !== undefined || action.args.estimate !== undefined) {
+        fail(
+          `actions[${index}] balance must not specify account or estimate (triggers unsafe Enso Shortcuts approval)`,
+        );
       }
       return;
     }

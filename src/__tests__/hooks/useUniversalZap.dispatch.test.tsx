@@ -28,10 +28,13 @@ import {
   fetchVaultToVaultRoute,
   fetchYldVaultToExternalVaultRoute,
   fetchYldVaultToIlliquidRoute,
+  fetchYscvxCrvLpMigrateRoute,
+  fetchYscvxCrvLpZapInRoute,
+  fetchYscvxCrvLpZapOutRoute,
   fetchZapInRoute,
   fetchZapOutRoute,
 } from "@/lib/enso";
-import { TOKENS, VAULT_ADDRESSES } from "@/config/vaults";
+import { TOKENS, VAULT_ADDRESSES, YSCVXCRV_LP } from "@/config/vaults";
 import { USDC_ADDRESS, YVUSDC1_ADDRESS } from "@/config/addresses";
 import type { EnsoToken } from "@/types/enso";
 
@@ -83,6 +86,9 @@ vi.mock("@/lib/enso", async (importOriginal) => {
     fetchSpecialTokenToExternalVaultRoute: notStubbed(),
     fetchLegacyMorphoWrapRoute: notStubbed(),
     fetchLegacyMorphoZapInRoute: notStubbed(),
+    fetchYscvxCrvLpZapInRoute: notStubbed(),
+    fetchYscvxCrvLpZapOutRoute: notStubbed(),
+    fetchYscvxCrvLpMigrateRoute: notStubbed(),
   };
 });
 
@@ -105,6 +111,10 @@ const PXCVX = token(TOKENS.PXCVX, "pxCVX", 18);
 const YVUSDC1 = token(YVUSDC1_ADDRESS, "yvUSDC-1", 6, "defi");
 const YSCVXCRV = token(VAULT_ADDRESSES.YSCVXCRV, "yscvxCRV", 18, "defi");
 const YSCVX = token(VAULT_ADDRESSES.YSCVX, "ysCVX", 18, "defi");
+const CRV = token(TOKENS.CRV, "CRV", 18);
+const YSCVX_LP = token(YSCVXCRV_LP.POOL, "yscvxCRV/CRV", 18, "defi");
+const STAKEDAO_LP = token(YSCVXCRV_LP.STAKEDAO_VAULT, "sd-yscvxCRVLP-vault", 18, "defi");
+const YEARN_LP = token(YSCVXCRV_LP.YEARN_VAULT, "yvCurve-yscvxCRVLP-f", 18, "defi");
 
 /** Every route builder the dispatcher can reach; each one is stubbed to reject. */
 const BUILDERS = {
@@ -132,6 +142,9 @@ const BUILDERS = {
   fetchSpecialTokenToExternalVaultRoute: vi.mocked(fetchSpecialTokenToExternalVaultRoute),
   fetchLegacyMorphoWrapRoute: vi.mocked(fetchLegacyMorphoWrapRoute),
   fetchLegacyMorphoZapInRoute: vi.mocked(fetchLegacyMorphoZapInRoute),
+  fetchYscvxCrvLpZapInRoute: vi.mocked(fetchYscvxCrvLpZapInRoute),
+  fetchYscvxCrvLpZapOutRoute: vi.mocked(fetchYscvxCrvLpZapOutRoute),
+  fetchYscvxCrvLpMigrateRoute: vi.mocked(fetchYscvxCrvLpMigrateRoute),
 };
 
 function expectOnlyBuilder(name: keyof typeof BUILDERS) {
@@ -211,5 +224,30 @@ describe("useUniversalZap dispatch table", () => {
   it("vault underlying → its own vault is a direct deposit with no builder", async () => {
     await runQuote(CVXCRV, YSCVXCRV, "100");
     expectNoBuilder();
+  });
+
+  it("CRV → Curve yscvxCRV/CRV LP uses the balanced LP zap-in builder (never fetchRoute)", async () => {
+    await runQuote(CRV, YSCVX_LP, "1000");
+    expectOnlyBuilder("fetchYscvxCrvLpZapInRoute");
+  });
+
+  it("CRV → Stake DAO yscvxCRV/CRV vault uses the balanced LP zap-in builder", async () => {
+    await runQuote(CRV, STAKEDAO_LP, "1000");
+    expectOnlyBuilder("fetchYscvxCrvLpZapInRoute");
+  });
+
+  it("yscvxCRV → Yearn yscvxCRV/CRV vault uses the balanced LP zap-in builder (not fetchZapOutRoute)", async () => {
+    await runQuote(YSCVXCRV, YEARN_LP, "1000");
+    expectOnlyBuilder("fetchYscvxCrvLpZapInRoute");
+  });
+
+  it("Stake DAO yscvxCRV/CRV vault → CRV uses the heavy-side LP zap-out builder", async () => {
+    await runQuote(STAKEDAO_LP, CRV, "1000");
+    expectOnlyBuilder("fetchYscvxCrvLpZapOutRoute");
+  });
+
+  it("Curve yscvxCRV/CRV LP → Stake DAO vault uses the 1:1 LP migrate builder", async () => {
+    await runQuote(YSCVX_LP, STAKEDAO_LP, "1000");
+    expectOnlyBuilder("fetchYscvxCrvLpMigrateRoute");
   });
 });

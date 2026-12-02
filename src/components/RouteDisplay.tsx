@@ -11,7 +11,7 @@
 import { useState } from "react";
 import { ExternalLink } from "lucide-react";
 import type { RouteInfo, RouteStep } from "@/types/enso";
-import { VAULTS } from "@/config/vaults";
+import { VAULTS, YSCVXCRV_LP_TARGETS } from "@/config/vaults";
 
 interface RouteDisplayProps {
   routeInfo?: RouteInfo;
@@ -66,7 +66,14 @@ function getTokenLogo(symbol: string): string | undefined {
   const vault = Object.values(VAULTS).find(
     (v) => v.symbol.toLowerCase() === normalized
   );
-  return vault?.logoSmall;
+  if (vault?.logoSmall) {
+    return vault.logoSmall;
+  }
+  // Check Curve yscvxCRV/CRV LP & gauge/vault wrappers
+  const lpTarget = Object.values(YSCVXCRV_LP_TARGETS).find(
+    (t) => t.symbol.toLowerCase() === normalized
+  );
+  return lpTarget?.logoURI;
 }
 
 // Protocol styles - use foreground color for all protocols to match UI
