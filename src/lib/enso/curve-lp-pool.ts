@@ -1,4 +1,5 @@
 import { decodeAbiParameters, encodeFunctionData, parseAbi } from "viem";
+import { computeCurveLpNavUsd } from "@yldfi/enso-core/curve-lp";
 import { batchRpcCalls } from "@/lib/curve";
 import { rpcWithFallback } from "./api";
 import type { CurvePoolVariant, VerifiedCurveLpTarget } from "./curve-lp-registry";
@@ -255,11 +256,12 @@ export function computeCurveLpUsdPrice(params: {
     coin1Decimals,
     targetPps = CURVE_SCALE,
   } = params;
-  const supply = Number(state.totalSupply) / 1e18;
-  if (!(supply > 0)) return 0;
-
-  const bal0 = Number(state.balances[0]) / 10 ** coin0Decimals;
-  const bal1 = Number(state.balances[1]) / 10 ** coin1Decimals;
-  const lpUsd = (bal0 * coin0Usd + bal1 * coin1Usd) / supply;
+  const lpUsd = computeCurveLpNavUsd({
+    balances: state.balances,
+    decimals: [coin0Decimals, coin1Decimals],
+    pricesUsd: [coin0Usd, coin1Usd],
+    totalSupply: state.totalSupply,
+  });
+  if (lpUsd == null) return 0;
   return lpUsd * (Number(targetPps) / 1e18);
 }

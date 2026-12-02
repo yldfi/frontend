@@ -1,5 +1,7 @@
 minimumReleaseAge: 10080
 minimumReleaseAgeExclude:
+  # First-party packages we publish and control are exempt from the 7-day age gate.
+  - "@yldfi/enso-core"
   # Security patch for critical Windows command injection (GHSA-ghv9-86vm-4v8m),
   # published 2026-11-29; exempt from the 7-day gate like Dependabot security updates.
   - cross-spawn@7.1.2
