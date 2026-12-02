@@ -12,6 +12,10 @@ import type {
 import { RPC_TIMEOUT_MS, getAllRpcUrls, isRpcTimeout, rpcAuthHeaderFor } from "@/config/rpc";
 import { fetchEnsoIntent, shouldUsePlainTokenSwapIntent } from "@/lib/enso-intents";
 import {
+  assertNoEnsoShortcutsApprovalInCalldata,
+  isEnsoShortcutsAddress,
+} from "@yldfi/enso-core";
+import {
   assertProtectedEnsoBundleActions,
   assertSafeSlippageBps,
 } from "@/lib/enso-swap-protection";
@@ -350,6 +354,11 @@ export async function fetchRoute(params: EnsoRouteRequest): Promise<EnsoRouteRes
     priceImpact: routeData.priceImpact,
     route: routeData.route.map((hop) => `${hop.action} via ${hop.protocol}`),
   });
+
+  if (isEnsoShortcutsAddress(routeData.tx.to)) {
+    throw new Error("Enso route returned forbidden Enso Shortcuts target");
+  }
+  assertNoEnsoShortcutsApprovalInCalldata(routeData.tx.data, "Enso route");
 
   return {
     tx: {
@@ -696,6 +705,11 @@ export async function fetchBundle(params: {
       route: bundleData.route,
     });
   }
+
+  if (isEnsoShortcutsAddress(bundleData.tx.to)) {
+    throw new Error("Enso bundle returned forbidden Enso Shortcuts target");
+  }
+  assertNoEnsoShortcutsApprovalInCalldata(bundleData.tx.data, "Enso bundle");
 
   return {
     tx: {

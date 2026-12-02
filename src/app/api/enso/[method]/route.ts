@@ -187,6 +187,12 @@ export async function POST(
           fetchSpecialTokenToIlliquidRoute,
           fetchYldVaultToExternalVaultRoute,
           fetchYldVaultToIlliquidRoute,
+          fetchYscvxCrvLpMigrateRoute,
+          fetchYscvxCrvLpZapInRoute,
+          fetchYscvxCrvLpZapOutRoute,
+          fetchCurveLpMigrateRoute,
+          fetchCurveLpZapInRoute,
+          fetchCurveLpZapOutRoute,
           fetchZapInRoute,
           fetchZapOutRoute,
           fetchVaultToVaultRoute,
@@ -476,6 +482,72 @@ export async function POST(
             return respond(bundle);
           }
 
+          case "yscvxCrvLpZapIn": {
+            const bundle = await fetchYscvxCrvLpZapInRoute({
+              fromAddress: body.fromAddress,
+              inputToken: body.inputToken,
+              outputToken: body.outputToken,
+              amountIn: body.amountIn,
+              slippage: body.slippage,
+            });
+            return respond(bundle);
+          }
+
+          case "yscvxCrvLpZapOut": {
+            const bundle = await fetchYscvxCrvLpZapOutRoute({
+              fromAddress: body.fromAddress,
+              inputToken: body.inputToken,
+              outputToken: body.outputToken,
+              amountIn: body.amountIn,
+              slippage: body.slippage,
+            });
+            return respond(bundle);
+          }
+
+          case "yscvxCrvLpMigrate": {
+            const bundle = await fetchYscvxCrvLpMigrateRoute({
+              fromAddress: body.fromAddress,
+              inputToken: body.inputToken,
+              outputToken: body.outputToken,
+              amountIn: body.amountIn,
+              slippage: body.slippage,
+            });
+            return respond(bundle);
+          }
+
+          case "curveLpZapIn": {
+            const bundle = await fetchCurveLpZapInRoute({
+              fromAddress: body.fromAddress,
+              inputToken: body.inputToken,
+              outputToken: body.outputToken,
+              amountIn: body.amountIn,
+              slippage: body.slippage,
+            });
+            return respond(bundle);
+          }
+
+          case "curveLpZapOut": {
+            const bundle = await fetchCurveLpZapOutRoute({
+              fromAddress: body.fromAddress,
+              inputToken: body.inputToken,
+              outputToken: body.outputToken,
+              amountIn: body.amountIn,
+              slippage: body.slippage,
+            });
+            return respond(bundle);
+          }
+
+          case "curveLpMigrate": {
+            const bundle = await fetchCurveLpMigrateRoute({
+              fromAddress: body.fromAddress,
+              inputToken: body.inputToken,
+              outputToken: body.outputToken,
+              amountIn: body.amountIn,
+              slippage: body.slippage,
+            });
+            return respond(bundle);
+          }
+
           case "yldVaultToVault": {
             const sourceVault = getIntentVault(body.sourceVault);
             const targetVault = getIntentVault(body.targetVault);
@@ -627,6 +699,13 @@ export async function POST(
           useEoa: true,
         });
         return NextResponse.json(balances, { headers: cors });
+      }
+
+      case "curve-lp": {
+        assertAddress(body.address, "address");
+        const { resolveVerifiedCurveLpTarget } = await import("@/lib/enso");
+        const target = await resolveVerifiedCurveLpTarget(body.address);
+        return NextResponse.json({ target }, { headers: cors });
       }
 
       default:

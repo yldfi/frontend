@@ -90,6 +90,62 @@ export {
   requiresCustomZapRoute,
 } from "./enso/yld-vault-zaps";
 export {
+  calcBalancedSplit,
+  calcExpectedLpMint,
+  calcExpectedWithdrawOneCoin,
+  computeYscvxCrvLpUsdPrice,
+  heavierCoinIndex,
+  lpToTargetShares,
+  quoteCurveCvxCrvToCrv,
+  quoteCurveCvxCrvToYscvxCrvBatch,
+  quoteMaverickCrvToYscvxCrvBatch,
+  readGasCostPerUnitYscvxCrv,
+  readTargetLpPricePerShare,
+  readYscvxCrvPoolState,
+  selectCrvToYscvxCrvSplit,
+  targetSharesToLp,
+} from "./enso/yscvxcrv-lp-pool";
+export {
+  fetchYscvxCrvLpMigrateRoute,
+  fetchYscvxCrvLpZapInRoute,
+  fetchYscvxCrvLpZapOutRoute,
+} from "./enso/yscvxcrv-lp-routes";
+export {
+  CURVE_METAREGISTRY,
+  STAKEDAO_CURVE_CONTROLLER,
+  CONVEX_BOOSTER,
+  YEARN_V2_CURVE_FACTORY,
+  YEARN_V2_REGISTRY,
+  isKnownNonCurveLpToken,
+  resetCurveLpRegistryCache,
+  resolveVerifiedCurveLpTarget,
+  fetchVerifiedCurveLpTarget,
+  type CurveLpWrapperKind,
+  type CurvePoolVariant,
+  type VerifiedCurveLpTarget,
+} from "./enso/curve-lp-registry";
+export {
+  CURVE_SCALE,
+  readCurveTwoCoinPoolState,
+  readCurveTargetPricePerShare,
+  curveLpToTargetShares,
+  curveTargetSharesToLp,
+  quoteCurveAddLiquidity,
+  quoteCurveWithdrawOneCoin,
+  calcGenericBalancedSplit,
+  heavierPoolCoinIndex,
+  computeCurveLpUsdPrice,
+  type CurveTwoCoinPoolState,
+  type GenericBalancedSplit,
+} from "./enso/curve-lp-pool";
+export {
+  fetchCurveLpMigrateRoute,
+  fetchCurveLpZapInRoute,
+  fetchCurveLpZapOutRoute,
+  appendWrapGenericLpToTarget,
+  appendUnwrapGenericTargetToLp,
+} from "./enso/curve-lp-routes";
+export {
   fetchAnyFromBeefyRoute,
   fetchAnyFromErc4626ExternalVaultRoute,
   fetchAnyFromUCrvRoute,

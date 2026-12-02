@@ -1,0 +1,475 @@
+// @vitest-environment node
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { encodeAbiParameters, encodeFunctionData, parseAbi } from "viem";
+import { YSCVXCRV_LP } from "@/config/vaults";
+import { ENSO_SHORTCUTS, ETH_ADDRESS } from "@/lib/enso/constants";
+import {
+  calcGenericBalancedSplit,
+  computeCurveLpUsdPrice,
+  CURVE_SCALE,
+  heavierPoolCoinIndex,
+} from "@/lib/enso/curve-lp-pool";
+import {
+  CONVEX_BOOSTER,
+  CURVE_METAREGISTRY,
+  isKnownNonCurveLpToken,
+  resetCurveLpRegistryCache,
+  STAKEDAO_CURVE_CONTROLLER,
+  YEARN_V2_CURVE_FACTORY,
+  type VerifiedCurveLpTarget,
+} from "@/lib/enso/curve-lp-registry";
+import type { EnsoBundleAction } from "@/types/enso";
+
+const TEST_USER = "0x1111111111111111111111111111111111111111";
+const USDC = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48" as const;
+const CRVUSD = "0xf939E0A03FB07F59A73314E73794Be0E57ac1b4E" as const;
+const USDT = "0xdAC17F958D2ee523a2206206994597C13D831ec7" as const;
+const CRVUSD_USDC_POOL = "0x4DEcE678ceceb27446b35C672dC7d61F30bAD69E" as const;
+const CRVUSD_USDC_GAUGE = "0x95f00391cB5EebCd190EB58728B4CE23DbFa6ac1" as const;
+const CRVUSD_USDC_SD = "0xD4467fBCBd3511112D2FD1af667E745D4987C8eb" as const;
+const CRVUSD_USDC_CVX = "0x75A2F59eC37c18962c53b0244D60B53f749DF25E" as const;
+const CRVUSD_USDC_YV = "0x7cA00559B978CFde81297849be6151d3ccB408A9" as const;
+
+const CRVUSD_USDT_POOL = "0x390f3595bCa2Df7d23783dFd126427CCeb997BF4" as const;
+
+const mocks = vi.hoisted(() => ({
+  fetchBundle: vi.fn(),
+  estimateRouteOutput: vi.fn(),
+  fetchDynamicInputEstimate: vi.fn(),
+  rpcWithFallback: vi.fn(),
+  resolveVerifiedCurveLpTarget: vi.fn(),
+  readCurveTwoCoinPoolState: vi.fn(),
+  readCurveTargetPricePerShare: vi.fn(),
+  quoteCurveAddLiquidity: vi.fn(),
+  quoteCurveWithdrawOneCoin: vi.fn(),
+  fetchYscvxCrvLpZapInRoute: vi.fn(),
+  fetchYscvxCrvLpZapOutRoute: vi.fn(),
+  fetchYscvxCrvLpMigrateRoute: vi.fn(),
+}));
+
+vi.mock("@/lib/enso/api", () => ({
+  fetchBundle: mocks.fetchBundle,
+  estimateRouteOutput: mocks.estimateRouteOutput,
+  fetchDynamicInputEstimate: mocks.fetchDynamicInputEstimate,
+  rpcWithFallback: mocks.rpcWithFallback,
+}));
+
+vi.mock("@/lib/enso/curve-lp-registry", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/enso/curve-lp-registry")>();
+  return {
+    ...actual,
+    resolveVerifiedCurveLpTarget: mocks.resolveVerifiedCurveLpTarget,
+  };
+});
+
+vi.mock("@/lib/enso/curve-lp-pool", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/enso/curve-lp-pool")>();
+  return {
+    ...actual,
+    readCurveTwoCoinPoolState: mocks.readCurveTwoCoinPoolState,
+    readCurveTargetPricePerShare: mocks.readCurveTargetPricePerShare,
+    quoteCurveAddLiquidity: mocks.quoteCurveAddLiquidity,
+    quoteCurveWithdrawOneCoin: mocks.quoteCurveWithdrawOneCoin,
+  };
+});
+
+vi.mock("@/lib/enso/yscvxcrv-lp-routes", () => ({
+  fetchYscvxCrvLpZapInRoute: mocks.fetchYscvxCrvLpZapInRoute,
+  fetchYscvxCrvLpZapOutRoute: mocks.fetchYscvxCrvLpZapOutRoute,
+  fetchYscvxCrvLpMigrateRoute: mocks.fetchYscvxCrvLpMigrateRoute,
+}));
+
+import {
+  fetchCurveLpMigrateRoute,
+  fetchCurveLpZapInRoute,
+  fetchCurveLpZapOutRoute,
+} from "@/lib/enso/curve-lp-routes";
+
+const CRVUSD_USDC_LP_TARGET: VerifiedCurveLpTarget = {
+  address: CRVUSD_USDC_POOL,
+  kind: "lp",
+  protocol: "Curve",
+  lpToken: CRVUSD_USDC_POOL,
+  pool: CRVUSD_USDC_POOL,
+  gauge: CRVUSD_USDC_GAUGE,
+  isOneToOne: true,
+  poolVariant: "legacy",
+  coins: [USDC, CRVUSD],
+  coinDecimals: [6, 18],
+  supportsBalancedZap: true,
+  symbol: "crvUSDUSDC",
+  name: "Curve crvUSD/USDC LP",
+};
+
+const CRVUSD_USDC_SD_TARGET: VerifiedCurveLpTarget = {
+  ...CRVUSD_USDC_LP_TARGET,
+  address: CRVUSD_USDC_SD,
+  kind: "erc4626",
+  protocol: "Stake DAO",
+  symbol: "sd-crvUSDUSDC-vault",
+  name: "Stake DAO crvUSD/USDC Vault",
+};
+
+const CRVUSD_USDC_CVX_TARGET: VerifiedCurveLpTarget = {
+  ...CRVUSD_USDC_LP_TARGET,
+  address: CRVUSD_USDC_CVX,
+  kind: "convex",
+  protocol: "Convex",
+  convexPid: 182,
+  symbol: "cvxcrvUSDUSDC",
+  name: "Convex crvUSD/USDC",
+};
+
+const CRVUSD_USDC_YV_TARGET: VerifiedCurveLpTarget = {
+  ...CRVUSD_USDC_LP_TARGET,
+  address: CRVUSD_USDC_YV,
+  kind: "yearn-v2",
+  protocol: "Yearn",
+  isOneToOne: false,
+  symbol: "yvCurve-crvUSDUSDC",
+  name: "Yearn crvUSD/USDC",
+};
+
+const CRVUSD_USDT_NG_TARGET: VerifiedCurveLpTarget = {
+  address: CRVUSD_USDT_POOL,
+  kind: "lp",
+  protocol: "Curve",
+  lpToken: CRVUSD_USDT_POOL,
+  pool: CRVUSD_USDT_POOL,
+  isOneToOne: true,
+  poolVariant: "ng",
+  coins: [USDT, CRVUSD],
+  coinDecimals: [6, 18],
+  supportsBalancedZap: true,
+  symbol: "crvUSDUSDT",
+  name: "Curve crvUSD/USDT LP",
+};
+
+describe("generic Curve LP math & registry helpers", () => {
+  it("computes balanced split and heavier coin across mixed decimals (6/18)", () => {
+    const state = {
+      balances: [100_000_000_000n, 900_000n * CURVE_SCALE] as [bigint, bigint], // 100k USDC (6d) vs 900k crvUSD (18d)
+      rates: [10n ** 30n, 10n ** 18n] as [bigint, bigint],
+      totalSupply: 1_000_000n * CURVE_SCALE,
+    };
+    expect(heavierPoolCoinIndex(state)).toBe(1);
+
+    // 1 USDC (1e6) = 1 crvUSD (1e18) -> coin1PerCoin0Scaled = (1e18 * 1e18) / 1e6 = 1e30
+    const coin1PerCoin0Scaled = (CURVE_SCALE * CURVE_SCALE) / 1_000_000n;
+    const { forCoin0, forCoin1 } = calcGenericBalancedSplit(1_000_000_000n, state.balances, coin1PerCoin0Scaled);
+    expect(forCoin0 + forCoin1).toBe(1_000_000_000n);
+    // 10% USDC / 90% crvUSD
+    expect(Number(forCoin0) / 1e9).toBeCloseTo(0.1, 3);
+    expect(Number(forCoin1) / 1e9).toBeCloseTo(0.9, 3);
+
+    const nav = computeCurveLpUsdPrice({
+      state,
+      coin0Usd: 1,
+      coin1Usd: 1,
+      coin0Decimals: 6,
+      coin1Decimals: 18,
+      targetPps: 1_050_000_000_000_000_000n,
+    });
+    expect(nav).toBeCloseTo(1.05, 4);
+  });
+
+  it("identifies base tokens as known non-Curve-LP tokens", () => {
+    expect(isKnownNonCurveLpToken(ETH_ADDRESS)).toBe(true);
+    expect(isKnownNonCurveLpToken(USDC)).toBe(true);
+    expect(isKnownNonCurveLpToken(CRVUSD_USDC_POOL)).toBe(false);
+  });
+
+  it("fast-paths known yscvxCRV/CRV targets without RPC calls", async () => {
+    resetCurveLpRegistryCache();
+    // Use the actual unmocked implementation directly for this check
+    const actualRegistry = await vi.importActual<typeof import("@/lib/enso/curve-lp-registry")>(
+      "@/lib/enso/curve-lp-registry",
+    );
+    const resolved = await actualRegistry.resolveVerifiedCurveLpTarget(YSCVXCRV_LP.STAKEDAO_VAULT);
+    expect(resolved).toMatchObject({
+      address: YSCVXCRV_LP.STAKEDAO_VAULT,
+      kind: "erc4626",
+      protocol: "Stake DAO",
+      pool: YSCVXCRV_LP.POOL,
+      poolVariant: "ng",
+      supportsBalancedZap: true,
+    });
+    expect(mocks.rpcWithFallback).not.toHaveBeenCalled();
+  });
+
+  it("verifies canonical Stake DAO vault via Multicall3 and rejects unverified spoofs", async () => {
+    resetCurveLpRegistryCache();
+    const actualRegistry = await vi.importActual<typeof import("@/lib/enso/curve-lp-registry")>(
+      "@/lib/enso/curve-lp-registry",
+    );
+    const encodeTuple = (items: Array<{ success: boolean; returnData: `0x${string}` }>) =>
+      encodeAbiParameters(
+        [
+          {
+            type: "tuple[]",
+            components: [
+              { name: "success", type: "bool" },
+              { name: "returnData", type: "bytes" },
+            ],
+          },
+        ],
+        [items],
+      );
+    const encAddr = (a: `0x${string}`) => encodeAbiParameters([{ type: "address" }], [a]);
+    const encStr = (s: string) => encodeAbiParameters([{ type: "string" }], [s]);
+
+    // Spoofed contract returning fake asset() & gauge() that ProtocolController does NOT recognize
+    const SPOOF = "0x2222222222222222222222222222222222222222" as const;
+    mocks.rpcWithFallback
+      .mockResolvedValueOnce({
+        result: encodeTuple([
+          { success: false, returnData: "0x" }, // get_pool_from_lp_token
+          { success: false, returnData: "0x" }, // lp_token
+          { success: true, returnData: encAddr(CRVUSD_USDC_POOL) }, // asset
+          { success: true, returnData: encAddr(CRVUSD_USDC_GAUGE) }, // gauge
+          { success: false, returnData: "0x" }, // token
+          { success: false, returnData: "0x" }, // operator
+          { success: true, returnData: encStr("FAKE") },
+          { success: true, returnData: encStr("Fake Vault") },
+        ]),
+      })
+      .mockResolvedValueOnce({
+        result: encodeTuple([
+          { success: true, returnData: encAddr(CRVUSD_USDC_SD) }, // controller returns REAL vault != SPOOF
+          { success: true, returnData: encAddr(CRVUSD_USDC_POOL) },
+          { success: true, returnData: encAddr(CRVUSD_USDC_POOL) },
+        ]),
+      });
+
+    const spoofResult = await actualRegistry.resolveVerifiedCurveLpTarget(SPOOF);
+    expect(spoofResult).toBeNull();
+    expect(CURVE_METAREGISTRY).toBe("0xF98B45FA17DE75FB1aD0e7aFD971b0ca00e379fC");
+    expect(STAKEDAO_CURVE_CONTROLLER).toBe("0x2d8BcE1FaE00a959354aCD9eBf9174337A64d4fb");
+    expect(CONVEX_BOOSTER).toBe("0xF403C135812408BFbE8713b5A23a04b3D48AAE31");
+    expect(YEARN_V2_CURVE_FACTORY).toBe("0x21b1FC8A52f179757bf555346130bF27c0C2A17A");
+    // Suppress unused helper warning
+    expect(encodeFunctionData({ abi: parseAbi(["function totalSupply() view returns (uint256)"]), functionName: "totalSupply" })).toBeTruthy();
+  });
+});
+
+describe("generalized Curve LP route builders", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.fetchBundle.mockImplementation(async ({ actions }: { actions: EnsoBundleAction[] }) => ({
+      tx: { to: "0xF75584eF6673aD213a685a1B58Cc0330B8eA22Cf", data: "0xb94c3609", value: "0", from: TEST_USER },
+      gas: "450000",
+      amountsOut: {},
+      route: [],
+      _actions: actions,
+    }));
+    mocks.readCurveTargetPricePerShare.mockResolvedValue(CURVE_SCALE);
+  });
+
+  it("delegates yscvxCRV/CRV targets to the Maverick-enabled yscvxCRV route builders", async () => {
+    mocks.resolveVerifiedCurveLpTarget.mockResolvedValue({
+      address: YSCVXCRV_LP.STAKEDAO_VAULT,
+      kind: "erc4626",
+      protocol: "Stake DAO",
+      lpToken: YSCVXCRV_LP.POOL,
+      pool: YSCVXCRV_LP.POOL,
+      isOneToOne: true,
+      poolVariant: "ng",
+      coins: [YSCVXCRV_LP.CRV, YSCVXCRV_LP.YSCVXCRV],
+      coinDecimals: [18, 18],
+      supportsBalancedZap: true,
+      symbol: "sd-yscvxCRVLP-vault",
+      name: "Stake DAO yscvxCRV/CRV Vault",
+    });
+    const sentinel = { tx: { to: "0x1", data: "0x", value: "0" }, gas: "1", amountsOut: {}, route: [] };
+    mocks.fetchYscvxCrvLpZapInRoute.mockResolvedValue(sentinel);
+    mocks.fetchYscvxCrvLpZapOutRoute.mockResolvedValue(sentinel);
+    mocks.fetchYscvxCrvLpMigrateRoute.mockResolvedValue(sentinel);
+
+    await fetchCurveLpZapInRoute({
+      fromAddress: TEST_USER,
+      inputToken: YSCVXCRV_LP.CRV,
+      outputToken: YSCVXCRV_LP.STAKEDAO_VAULT,
+      amountIn: "1000000000000000000000",
+      slippage: "100",
+    });
+    expect(mocks.fetchYscvxCrvLpZapInRoute).toHaveBeenCalledTimes(1);
+
+    await fetchCurveLpZapOutRoute({
+      fromAddress: TEST_USER,
+      inputToken: YSCVXCRV_LP.STAKEDAO_VAULT,
+      outputToken: YSCVXCRV_LP.CRV,
+      amountIn: "1000000000000000000000",
+      slippage: "100",
+    });
+    expect(mocks.fetchYscvxCrvLpZapOutRoute).toHaveBeenCalledTimes(1);
+
+    mocks.resolveVerifiedCurveLpTarget
+      .mockResolvedValueOnce({
+        address: YSCVXCRV_LP.POOL,
+        kind: "lp",
+        protocol: "Curve",
+        lpToken: YSCVXCRV_LP.POOL,
+        pool: YSCVXCRV_LP.POOL,
+        isOneToOne: true,
+        poolVariant: "ng",
+        coins: [YSCVXCRV_LP.CRV, YSCVXCRV_LP.YSCVXCRV],
+        coinDecimals: [18, 18],
+        supportsBalancedZap: true,
+        symbol: "yscvxCRV/CRV",
+        name: "Curve yscvxCRV/CRV LP",
+      })
+      .mockResolvedValueOnce({
+        address: YSCVXCRV_LP.STAKEDAO_VAULT,
+        kind: "erc4626",
+        protocol: "Stake DAO",
+        lpToken: YSCVXCRV_LP.POOL,
+        pool: YSCVXCRV_LP.POOL,
+        isOneToOne: true,
+        poolVariant: "ng",
+        coins: [YSCVXCRV_LP.CRV, YSCVXCRV_LP.YSCVXCRV],
+        coinDecimals: [18, 18],
+        supportsBalancedZap: true,
+        symbol: "sd-yscvxCRVLP-vault",
+        name: "Stake DAO yscvxCRV/CRV Vault",
+      });
+    await fetchCurveLpMigrateRoute({
+      fromAddress: TEST_USER,
+      inputToken: YSCVXCRV_LP.POOL,
+      outputToken: YSCVXCRV_LP.STAKEDAO_VAULT,
+      amountIn: "1000000000000000000000",
+      slippage: "100",
+    });
+    expect(mocks.fetchYscvxCrvLpMigrateRoute).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects unverified targets fail-closed", async () => {
+    mocks.resolveVerifiedCurveLpTarget.mockResolvedValue(null);
+    await expect(
+      fetchCurveLpZapInRoute({
+        fromAddress: TEST_USER,
+        inputToken: ETH_ADDRESS,
+        outputToken: "0x2222222222222222222222222222222222222222",
+        amountIn: "1000000000000000000",
+        slippage: "100",
+      }),
+    ).rejects.toThrow(/unverified/i);
+  });
+
+  it("builds balanced legacy add_liquidity + scarce-side cap + USDT zero-reset approvals on imbalanced pool", async () => {
+    mocks.resolveVerifiedCurveLpTarget.mockResolvedValue(CRVUSD_USDT_NG_TARGET);
+    mocks.readCurveTwoCoinPoolState.mockResolvedValue({
+      balances: [100_000_000_000n, 900_000n * CURVE_SCALE], // 10% USDT / 90% crvUSD
+      rates: [10n ** 30n, CURVE_SCALE],
+      totalSupply: 1_000_000n * CURVE_SCALE,
+    });
+    mocks.estimateRouteOutput.mockImplementation(async (_f: string, _in: string, tokenOut: string, amt: string) => {
+      if (tokenOut.toLowerCase() === CRVUSD.toLowerCase()) {
+        return (BigInt(amt) * 10n ** 12n).toString();
+      }
+      return amt;
+    });
+    // Single-sided USDT gives 900 LP; balanced gives 1,000 LP
+    mocks.quoteCurveAddLiquidity
+      .mockResolvedValueOnce(900n * CURVE_SCALE)
+      .mockResolvedValueOnce(1_000n * CURVE_SCALE);
+
+    await fetchCurveLpZapInRoute({
+      fromAddress: TEST_USER,
+      inputToken: USDT,
+      outputToken: CRVUSD_USDT_POOL,
+      amountIn: "1000000000", // 1,000 USDT
+      slippage: "100",
+    });
+
+    const actions = mocks.fetchBundle.mock.calls[0][0].actions as EnsoBundleAction[];
+    // Must contain math.min scarce-side cap
+    expect(actions.some((a) => a.protocol === "math" && a.action === "min")).toBe(true);
+    // Must bracket USDT approval with 0 resets before and after add_liquidity
+    const usdtZeroApproves = actions.filter(
+      (a) =>
+        a.protocol === "enso" &&
+        a.action === "call" &&
+        a.args.address === USDT &&
+        a.args.method === "approve" &&
+        Array.isArray(a.args.args) &&
+        a.args.args[1] === "0",
+    );
+    expect(usdtZeroApproves.length).toBeGreaterThanOrEqual(2);
+    // Must sweep leftover scarce USDT dust back to user
+    expect(
+      actions.some(
+        (a) =>
+          a.protocol === "erc20" &&
+          a.action === "transfer" &&
+          a.args.token === USDT &&
+          a.args.receiver === TEST_USER,
+      ),
+    ).toBe(true);
+  });
+
+  it("builds legacy heavy-side Zap Out from Convex DepositToken to ETH with dynamic floor + ETH unwrap", async () => {
+    mocks.resolveVerifiedCurveLpTarget.mockResolvedValue(CRVUSD_USDC_CVX_TARGET);
+    mocks.readCurveTwoCoinPoolState.mockResolvedValue({
+      balances: [100_000_000_000n, 900_000n * CURVE_SCALE], // crvUSD (idx 1) is heavy
+      rates: [10n ** 30n, CURVE_SCALE],
+      totalSupply: 1_000_000n * CURVE_SCALE,
+    });
+    mocks.quoteCurveWithdrawOneCoin.mockResolvedValue(500n * CURVE_SCALE);
+    mocks.fetchDynamicInputEstimate.mockResolvedValue({ amountOut: "250000000000000000" });
+
+    const res = await fetchCurveLpZapOutRoute({
+      fromAddress: TEST_USER,
+      inputToken: CRVUSD_USDC_CVX,
+      outputToken: ETH_ADDRESS,
+      amountIn: (500n * CURVE_SCALE).toString(),
+      slippage: "100",
+    });
+
+    const actions = mocks.fetchBundle.mock.calls[0][0].actions as EnsoBundleAction[];
+    // Action 0: Convex Booster withdraw(182, amountIn)
+    expect(actions[0].args).toMatchObject({
+      address: CONVEX_BOOSTER,
+      method: "withdraw",
+      tokenIn: CRVUSD_USDC_CVX,
+    });
+    // Action 1: Legacy 3-arg remove_liquidity_one_coin on heavy coin idx 1
+    expect(actions[1].args).toMatchObject({
+      address: CRVUSD_USDC_POOL,
+      method: "remove_liquidity_one_coin",
+    });
+    expect((actions[1].args.args as unknown[])[1]).toBe("1");
+    // Dynamic floor + WETH unwrap to native ETH
+    expect(actions.some((a) => a.protocol === "enso" && a.action === "minamountout")).toBe(true);
+    expect(actions.some((a) => a.protocol === "wrapped-native" && a.action === "redeem")).toBe(true);
+    expect(res.amountsOut[ETH_ADDRESS.toLowerCase()]).toBe("250000000000000000");
+  });
+
+  it("builds atomic Stake DAO -> Yearn V2 migration with live Yearn PPS and zero swaps", async () => {
+    mocks.resolveVerifiedCurveLpTarget
+      .mockResolvedValueOnce(CRVUSD_USDC_SD_TARGET)
+      .mockResolvedValueOnce(CRVUSD_USDC_YV_TARGET);
+    mocks.readCurveTargetPricePerShare
+      .mockResolvedValueOnce(CURVE_SCALE)
+      .mockResolvedValueOnce(1_050_000_000_000_000_000n); // 1.05 LP per yv share
+
+    const res = await fetchCurveLpMigrateRoute({
+      fromAddress: TEST_USER,
+      inputToken: CRVUSD_USDC_SD,
+      outputToken: CRVUSD_USDC_YV,
+      amountIn: (105n * CURVE_SCALE).toString(),
+      slippage: "100",
+    });
+
+    const actions = mocks.fetchBundle.mock.calls[0][0].actions as EnsoBundleAction[];
+    expect(actions.some((a) => a.protocol === "enso" && a.action === "route")).toBe(false);
+    expect(actions[0]).toMatchObject({
+      protocol: "erc4626",
+      action: "redeem",
+      args: { tokenIn: CRVUSD_USDC_SD, tokenOut: CRVUSD_USDC_POOL },
+    });
+    expect(actions.some((a) => a.args.address === CRVUSD_USDC_YV && a.args.method === "deposit")).toBe(true);
+    expect(res.amountsOut[CRVUSD_USDC_YV.toLowerCase()]).toBe((100n * CURVE_SCALE).toString());
+    // Ensure ENSO_SHORTCUTS is never used as a user approval target
+    expect(actions.some((a) => a.args.spender === ENSO_SHORTCUTS)).toBe(false);
+  });
+});

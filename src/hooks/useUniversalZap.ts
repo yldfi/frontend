@@ -26,8 +26,22 @@ import {
   fetchSpecialTokenToIlliquidRoute,
   fetchSpecialTokenToExternalVaultRoute,
   fetchYldVaultToIlliquidRoute,
+  fetchYscvxCrvLpMigrateRoute,
+  fetchYscvxCrvLpZapInRoute,
+  fetchYscvxCrvLpZapOutRoute,
+  fetchCurveLpMigrateRoute,
+  fetchCurveLpZapInRoute,
+  fetchCurveLpZapOutRoute,
+  fetchVerifiedCurveLpTarget,
+  computeCurveLpUsdPrice,
+  readCurveTargetPricePerShare,
+  readCurveTwoCoinPoolState,
+  type VerifiedCurveLpTarget,
   fetchLegacyMorphoWrapRoute,
   fetchLegacyMorphoZapInRoute,
+  computeYscvxCrvLpUsdPrice,
+  readTargetLpPricePerShare,
+  readYscvxCrvPoolState,
   previewUCrvWithdraw,
   previewBeefyWithdraw,
   fetchTokenPrices,
@@ -44,7 +58,9 @@ import {
 } from "@/lib/enso";
 import {
   TOKENS,
+  YSCVXCRV_LP,
   getVaultByAddress,
+  getYscvxCrvLpTarget,
   isExternalVaultToken,
   getExternalVaultConfig as getExternalVaultConfigFn,
   isVaultEntryDisabled,
@@ -167,14 +183,55 @@ async function getAssetsPerShare(
 async function getPrices(addresses: string[]): Promise<Map<string, number | null>> {
   const out = new Map<string, number | null>();
   if (addresses.length === 0) return out;
+  const lpTargetsRequested = addresses
+    .map((a) => getYscvxCrvLpTarget(a))
+    .filter((t): t is NonNullable<typeof t> => t !== undefined);
+  const needsLpNav = lpTargetsRequested.length > 0;
+  const fetchAddrs = needsLpNav
+    ? Array.from(new Set([...addresses, YSCVXCRV_LP.CRV, TOKENS.CVXCRV]))
+    : addresses;
+
   try {
-    const prices = await fetchTokenPrices(addresses);
+    const prices = await fetchTokenPrices(fetchAddrs);
     for (const p of prices) out.set(p.address.toLowerCase(), p.price);
   } catch {
     // swallow
   }
   for (const a of addresses) {
     if (!out.has(a.toLowerCase())) out.set(a.toLowerCase(), null);
+  }
+
+  // Price Curve yscvxCRV/CRV LP and its 4 gauge/vault wrappers on-chain from
+  // live pool balances + yscvxCRV.convertToAssets(1e18), since Enso often lacks
+  // feeds for gauge/vault wrappers and Curve's USD feed can drift from market.
+  if (needsLpNav) {
+    const crvPx = out.get(YSCVXCRV_LP.CRV.toLowerCase()) ?? null;
+    const cvxCrvPx = out.get(TOKENS.CVXCRV.toLowerCase()) ?? null;
+    if (crvPx !== null && cvxCrvPx !== null) {
+      try {
+        const poolState = await readYscvxCrvPoolState();
+        const ppsList = await Promise.all(
+          lpTargetsRequested.map((t) => readTargetLpPricePerShare(t)),
+        );
+        lpTargetsRequested.forEach((target, idx) => {
+          const usd = computeYscvxCrvLpUsdPrice({
+            state: poolState,
+            crvUsd: crvPx,
+            cvxCrvUsd: cvxCrvPx,
+            targetPps: ppsList[idx],
+          });
+          if (usd > 0) {
+            out.set(target.address.toLowerCase(), usd);
+          }
+        });
+        const yscvxCrvKey = YSCVXCRV_LP.YSCVXCRV.toLowerCase();
+        if (addresses.some((a) => a.toLowerCase() === yscvxCrvKey)) {
+          out.set(yscvxCrvKey, (Number(poolState.yscvxCrvAssetsPerShare) / 1e18) * cvxCrvPx);
+        }
+      } catch {
+        // fall back to whatever Enso returned
+      }
+    }
   }
 
   // For pxCVX / lpxCVX the Curve pool mid-rate is the authoritative
@@ -474,6 +531,158 @@ export function useUniversalZap({
             action: isDirectDeposit ? "deposit" : "withdraw",
             symbol: vault.symbol,
           },
+        };
+      }
+
+      // ──────────────────────────────────────────────────────────
+      // Case 0.5: Curve yscvxCRV/CRV LP & gauge/vault wrappers
+      // (Curve LP, Curve gauge, Stake DAO vault, Convex deposit token, Yearn V2).
+      // Never fall through to Enso /route (which deposits single-sided CRV into
+      // the imbalanced pool and gets backrun). Always use balanced Option B
+      // zap-in, heavy-side zap-out, or 1:1 / exact-PPS migration.
+      // ──────────────────────────────────────────────────────────
+      const inputLpTarget = getYscvxCrvLpTarget(inputToken.address);
+      const outputLpTarget = getYscvxCrvLpTarget(outputToken.address);
+      const inputIsYscvxCrv =
+        inputToken.address.toLowerCase() === YSCVXCRV_LP.YSCVXCRV.toLowerCase();
+      const outputIsYscvxCrv =
+        outputToken.address.toLowerCase() === YSCVXCRV_LP.YSCVXCRV.toLowerCase();
+      const inputIsPxOrLpx =
+        isPxCvxToken(inputToken.address) || isLpxCvxToken(inputToken.address);
+      const outputIsPxOrLpx =
+        isPxCvxToken(outputToken.address) || isLpxCvxToken(outputToken.address);
+      const outputIsExternalEarly = isExternalVaultToken(outputToken.address);
+
+      if (inputLpTarget && outputLpTarget) {
+        const bundle = await fetchYscvxCrvLpMigrateRoute({
+          fromAddress: userAddress,
+          inputToken: inputToken.address,
+          outputToken: outputToken.address,
+          amountIn: amountInWei,
+          slippage,
+        });
+        const outKey = outputToken.address.toLowerCase();
+        const outRaw = bundle.amountsOut[outKey] || bundle.amountsOut[outputToken.address] || "0";
+        const outFmt = formatUnits(BigInt(outRaw), outputDecimals);
+        const inNum = Number(inputAmount);
+        const outNum = Number(outFmt);
+
+        const priceMap = await getPrices([inputToken.address, outputToken.address]);
+        const inPx = priceMap.get(inputToken.address.toLowerCase()) ?? null;
+        const outPx = priceMap.get(outKey) ?? null;
+        const inUsd = inPx !== null ? inNum * inPx : null;
+        const outUsd = outPx !== null ? outNum * outPx : null;
+
+        return {
+          inputToken,
+          inputAmount,
+          outputAmount: outRaw,
+          outputAmountFormatted: outFmt,
+          exchangeRate: inNum > 0 ? outNum / inNum : 0,
+          inputUsdValue: inUsd,
+          outputUsdValue: outUsd,
+          priceImpact: calculateRoutePriceImpact(inUsd, outUsd, bundle.routeInfo, null),
+          gasEstimate: bundle.gas,
+          tx: { to: bundle.tx.to, data: bundle.tx.data, value: bundle.tx.value },
+          route: [],
+          routeInfo: bundle.routeInfo,
+        };
+      }
+
+      if (
+        outputLpTarget &&
+        (!inputIsYld || inputIsYscvxCrv) &&
+        !inputIsExternal &&
+        !inputIsPxOrLpx &&
+        !isLegacyMorphoToken(inputToken.address)
+      ) {
+        const bundle = await fetchYscvxCrvLpZapInRoute({
+          fromAddress: userAddress,
+          inputToken: inputToken.address,
+          outputToken: outputToken.address,
+          amountIn: amountInWei,
+          slippage,
+        });
+        const outKey = outputToken.address.toLowerCase();
+        const outRaw = bundle.amountsOut[outKey] || bundle.amountsOut[outputToken.address] || "0";
+        const outFmt = formatUnits(BigInt(outRaw), outputDecimals);
+        const inNum = Number(inputAmount);
+        const outNum = Number(outFmt);
+
+        const priceMap = await getPrices([inputToken.address, outputToken.address]);
+        const inPx = priceMap.get(inputToken.address.toLowerCase()) ?? null;
+        const outPx = priceMap.get(outKey) ?? null;
+        const inUsd = inPx !== null ? inNum * inPx : null;
+        const outUsd = outPx !== null ? outNum * outPx : null;
+        const priceImpact = calculateRoutePriceImpact(
+          inUsd,
+          outUsd,
+          bundle.routeInfo,
+          bundle.priceImpact ?? null,
+        );
+        const routeInfo = annotateEnsoStepSlippage(bundle.routeInfo, priceImpact);
+
+        return {
+          inputToken,
+          inputAmount,
+          outputAmount: outRaw,
+          outputAmountFormatted: outFmt,
+          exchangeRate: inNum > 0 ? outNum / inNum : 0,
+          inputUsdValue: inUsd,
+          outputUsdValue: outUsd,
+          priceImpact,
+          gasEstimate: bundle.gas,
+          tx: { to: bundle.tx.to, data: bundle.tx.data, value: bundle.tx.value },
+          route: [],
+          routeInfo,
+        };
+      }
+
+      if (
+        inputLpTarget &&
+        (!outputIsYld || outputIsYscvxCrv) &&
+        !outputIsExternalEarly &&
+        !outputIsPxOrLpx
+      ) {
+        const bundle = await fetchYscvxCrvLpZapOutRoute({
+          fromAddress: userAddress,
+          inputToken: inputToken.address,
+          outputToken: outputToken.address,
+          amountIn: amountInWei,
+          slippage,
+        });
+        const outKey = outputToken.address.toLowerCase();
+        const outRaw = bundle.amountsOut[outKey] || bundle.amountsOut[outputToken.address] || "0";
+        const outFmt = formatUnits(BigInt(outRaw), outputDecimals);
+        const inNum = Number(inputAmount);
+        const outNum = Number(outFmt);
+
+        const priceMap = await getPrices([inputToken.address, outputToken.address]);
+        const inPx = priceMap.get(inputToken.address.toLowerCase()) ?? null;
+        const outPx = priceMap.get(outKey) ?? null;
+        const inUsd = inPx !== null ? inNum * inPx : null;
+        const outUsd = outPx !== null ? outNum * outPx : null;
+        const priceImpact = calculateRoutePriceImpact(
+          inUsd,
+          outUsd,
+          bundle.routeInfo,
+          bundle.priceImpact ?? null,
+        );
+        const routeInfo = annotateEnsoStepSlippage(bundle.routeInfo, priceImpact);
+
+        return {
+          inputToken,
+          inputAmount,
+          outputAmount: outRaw,
+          outputAmountFormatted: outFmt,
+          exchangeRate: inNum > 0 ? outNum / inNum : 0,
+          inputUsdValue: inUsd,
+          outputUsdValue: outUsd,
+          priceImpact,
+          gasEstimate: bundle.gas,
+          tx: { to: bundle.tx.to, data: bundle.tx.data, value: bundle.tx.value },
+          route: [],
+          routeInfo,
         };
       }
 
@@ -1661,6 +1870,125 @@ export function useUniversalZap({
           route: [],
           routeInfo,
           legacyMorphoPermit: bundle.legacyMorphoPermit,
+        };
+      }
+
+      // Case 3.5: Generalized canonical Curve LP & gauge/Stake DAO/Convex/Yearn wrappers
+      const [inCurveTarget, outCurveTarget] = await Promise.all([
+        fetchVerifiedCurveLpTarget(inputToken.address),
+        fetchVerifiedCurveLpTarget(outputToken.address),
+      ]);
+
+      const isSameCurveLpMigration =
+        inCurveTarget !== null &&
+        outCurveTarget !== null &&
+        inCurveTarget.lpToken.toLowerCase() === outCurveTarget.lpToken.toLowerCase();
+      const canCurveLpZapIn =
+        inCurveTarget === null &&
+        outCurveTarget !== null &&
+        outCurveTarget.supportsBalancedZap;
+      const canCurveLpZapOut =
+        outCurveTarget === null &&
+        inCurveTarget !== null &&
+        inCurveTarget.supportsBalancedZap;
+
+      if (isSameCurveLpMigration || canCurveLpZapIn || canCurveLpZapOut) {
+        const bundle = isSameCurveLpMigration
+          ? await fetchCurveLpMigrateRoute({
+              fromAddress: userAddress,
+              inputToken: inputToken.address,
+              outputToken: outputToken.address,
+              amountIn: amountInWei,
+              slippage,
+            })
+          : canCurveLpZapIn
+            ? await fetchCurveLpZapInRoute({
+                fromAddress: userAddress,
+                inputToken: inputToken.address,
+                outputToken: outputToken.address,
+                amountIn: amountInWei,
+                slippage,
+              })
+            : await fetchCurveLpZapOutRoute({
+                fromAddress: userAddress,
+                inputToken: inputToken.address,
+                outputToken: outputToken.address,
+                amountIn: amountInWei,
+                slippage,
+              });
+
+        const outRaw =
+          bundle.amountsOut[outputToken.address.toLowerCase()] ||
+          bundle.amountsOut[outputToken.address] ||
+          "0";
+        const outFmt = formatUnits(BigInt(outRaw), outputDecimals);
+        const inNum = Number(inputAmount);
+        const outNum = Number(outFmt);
+
+        const priceAddrs = new Set<string>([inputToken.address, outputToken.address]);
+        for (const t of [inCurveTarget, outCurveTarget]) {
+          if (t && t.coins.length === 2) {
+            priceAddrs.add(t.coins[0]);
+            priceAddrs.add(t.coins[1]);
+          }
+        }
+        const priceMap = await getPrices([...priceAddrs]);
+
+        const resolveNavPrice = async (
+          target: VerifiedCurveLpTarget | null,
+          fallbackAddr: string,
+        ): Promise<number | null> => {
+          const existing = priceMap.get(fallbackAddr.toLowerCase()) ?? null;
+          if (!target || target.coins.length !== 2) return existing;
+          const p0 = priceMap.get(target.coins[0].toLowerCase()) ?? null;
+          const p1 = priceMap.get(target.coins[1].toLowerCase()) ?? null;
+          if (p0 === null || p1 === null) return existing;
+          try {
+            const [state, pps] = await Promise.all([
+              readCurveTwoCoinPoolState(target),
+              readCurveTargetPricePerShare(target),
+            ]);
+            const nav = computeCurveLpUsdPrice({
+              state,
+              coin0Usd: p0,
+              coin1Usd: p1,
+              coin0Decimals: target.coinDecimals[0] ?? 18,
+              coin1Decimals: target.coinDecimals[1] ?? 18,
+              targetPps: pps,
+            });
+            return nav > 0 ? nav : existing;
+          } catch {
+            return existing;
+          }
+        };
+
+        const [inPx, outPx] = await Promise.all([
+          resolveNavPrice(inCurveTarget, inputToken.address),
+          resolveNavPrice(outCurveTarget, outputToken.address),
+        ]);
+        const inUsd = inPx !== null ? inNum * inPx : null;
+        const outUsd = outPx !== null ? outNum * outPx : null;
+        const priceImpact = calculateRoutePriceImpact(
+          inUsd,
+          outUsd,
+          bundle.routeInfo,
+          bundle.priceImpact ?? null,
+        );
+        const routeInfo = annotateEnsoStepSlippage(bundle.routeInfo, priceImpact);
+
+        return {
+          inputToken,
+          inputAmount,
+          outputAmount: outRaw,
+          outputAmountFormatted: outFmt,
+          exchangeRate: inNum > 0 ? outNum / inNum : 0,
+          inputUsdValue: inUsd,
+          outputUsdValue: outUsd,
+          priceImpact,
+          gasEstimate: bundle.gas,
+          tx: { to: bundle.tx.to, data: bundle.tx.data, value: bundle.tx.value },
+          route: [],
+          routeInfo,
         };
       }
 

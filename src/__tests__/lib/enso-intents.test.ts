@@ -18,7 +18,7 @@ import {
   protectEnsoIntentResponse,
   shouldUsePlainTokenSwapIntent,
 } from "@/lib/enso-intents";
-import { LLAMA_AIRFORCE, TOKENS, VAULT_ADDRESSES } from "@/config/vaults";
+import { LLAMA_AIRFORCE, TOKENS, VAULT_ADDRESSES, YSCVXCRV_LP } from "@/config/vaults";
 import type { EnsoRouteResponse } from "@/types/enso";
 
 const USER = "0x1000000000000000000000000000000000000001";
@@ -991,5 +991,147 @@ describe("Enso intent response protection", () => {
         ],
       },
     })).toThrow("unexpected post-permit calls");
+  });
+});
+
+describe("yscvxCRV/CRV LP and gauge intents", () => {
+  const lpTargets = [
+    YSCVXCRV_LP.POOL,
+    YSCVXCRV_LP.CURVE_GAUGE,
+    YSCVXCRV_LP.STAKEDAO_VAULT,
+    YSCVXCRV_LP.CONVEX_TOKEN,
+    YSCVXCRV_LP.YEARN_VAULT,
+  ];
+
+  it.each(lpTargets)("blocks %s from plainTokenSwap so naive single-sided Enso routes cannot run", (target) => {
+    expect(() =>
+      assertValidEnsoIntentRequest({
+        intent: "plainTokenSwap",
+        fromAddress: USER,
+        tokenIn: TOKENS.CRV,
+        tokenOut: target,
+        amountIn: ONE_ETHER,
+        slippage: "100",
+      }),
+    ).toThrow("yscvxCrvLp");
+
+    expect(() =>
+      assertValidEnsoIntentRequest({
+        intent: "plainTokenSwap",
+        fromAddress: USER,
+        tokenIn: target,
+        tokenOut: TOKENS.CRV,
+        amountIn: ONE_ETHER,
+        slippage: "100",
+      }),
+    ).toThrow("yscvxCrvLp");
+  });
+
+  it.each(lpTargets)("accepts yscvxCrvLpZapIn and yscvxCrvLpZapOut for %s", (target) => {
+    expect(() =>
+      assertValidEnsoIntentRequest({
+        intent: "yscvxCrvLpZapIn",
+        fromAddress: USER,
+        inputToken: TOKENS.CRV,
+        outputToken: target,
+        amountIn: ONE_ETHER,
+        slippage: "100",
+      }),
+    ).not.toThrow();
+
+    expect(() =>
+      assertValidEnsoIntentRequest({
+        intent: "yscvxCrvLpZapIn",
+        fromAddress: USER,
+        inputToken: VAULT_ADDRESSES.YSCVXCRV,
+        outputToken: target,
+        amountIn: ONE_ETHER,
+        slippage: "100",
+      }),
+    ).not.toThrow();
+
+    expect(() =>
+      assertValidEnsoIntentRequest({
+        intent: "yscvxCrvLpZapOut",
+        fromAddress: USER,
+        inputToken: target,
+        outputToken: TOKENS.CRV,
+        amountIn: ONE_ETHER,
+        slippage: "100",
+      }),
+    ).not.toThrow();
+  });
+
+  it("accepts distinct LP/gauge pairs for yscvxCrvLpMigrate and rejects identical pairs", () => {
+    expect(() =>
+      assertValidEnsoIntentRequest({
+        intent: "yscvxCrvLpMigrate",
+        fromAddress: USER,
+        inputToken: YSCVXCRV_LP.POOL,
+        outputToken: YSCVXCRV_LP.STAKEDAO_VAULT,
+        amountIn: ONE_ETHER,
+        slippage: "100",
+      }),
+    ).not.toThrow();
+
+    expect(() =>
+      assertValidEnsoIntentRequest({
+        intent: "yscvxCrvLpMigrate",
+        fromAddress: USER,
+        inputToken: YSCVXCRV_LP.CURVE_GAUGE,
+        outputToken: YSCVXCRV_LP.CURVE_GAUGE,
+        amountIn: ONE_ETHER,
+        slippage: "100",
+      }),
+    ).toThrow("different");
+  });
+
+  it("validates generalized curveLpZapIn, curveLpZapOut, and curveLpMigrate intents", () => {
+    const CRVUSD_USDC_LP = "0x4DEcE678ceceb27446b35C672dC7d61F30bAD69E";
+    const CRVUSD_USDC_SD = "0xD4467fBCBd3511112D2FD1af667E745D4987C8eb";
+
+    expect(() =>
+      assertValidEnsoIntentRequest({
+        intent: "curveLpZapIn",
+        fromAddress: USER,
+        inputToken: TOKENS.CRV,
+        outputToken: CRVUSD_USDC_SD,
+        amountIn: ONE_ETHER,
+        slippage: "100",
+      }),
+    ).not.toThrow();
+
+    expect(() =>
+      assertValidEnsoIntentRequest({
+        intent: "curveLpZapOut",
+        fromAddress: USER,
+        inputToken: CRVUSD_USDC_SD,
+        outputToken: TOKENS.CRV,
+        amountIn: ONE_ETHER,
+        slippage: "100",
+      }),
+    ).not.toThrow();
+
+    expect(() =>
+      assertValidEnsoIntentRequest({
+        intent: "curveLpMigrate",
+        fromAddress: USER,
+        inputToken: CRVUSD_USDC_LP,
+        outputToken: CRVUSD_USDC_SD,
+        amountIn: ONE_ETHER,
+        slippage: "100",
+      }),
+    ).not.toThrow();
+
+    expect(() =>
+      assertValidEnsoIntentRequest({
+        intent: "curveLpMigrate",
+        fromAddress: USER,
+        inputToken: CRVUSD_USDC_SD,
+        outputToken: CRVUSD_USDC_SD,
+        amountIn: ONE_ETHER,
+        slippage: "100",
+      }),
+    ).toThrow("different");
   });
 });
