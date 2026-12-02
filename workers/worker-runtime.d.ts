@@ -1,5 +1,5 @@
 /* eslint-disable */
-// Runtime types generated with workerd@1.20261116.1 2026-09-02 no_nodejs_compat,no_nodejs_compat_v2
+// Runtime types generated with workerd@1.20261119.1 2026-09-02 no_nodejs_compat,no_nodejs_compat_v2
 // Begin runtime types
 /*! *****************************************************************************
 Copyright (c) Cloudflare. All rights reserved.
@@ -888,6 +888,7 @@ declare class Blob {
 }
 interface BlobOptions {
     type?: string;
+    endings?: "transparent" | "native";
 }
 /**
  * The **`File`** interface provides information about files and allows JavaScript in a web page to access their content.
@@ -912,6 +913,7 @@ declare class File extends Blob {
 interface FileOptions {
     type?: string;
     lastModified?: number;
+    endings?: "transparent" | "native";
 }
 /**
 * The Cache API allows fine grained control of reading and writing from the Cloudflare global network cache.
@@ -2597,7 +2599,7 @@ interface ReadableStreamValuesOptions {
  * [MDN Reference](https://developer.mozilla.org/docs/Web/API/CompressionStream)
  */
 declare class CompressionStream extends TransformStream<ArrayBuffer | ArrayBufferView, Uint8Array> {
-    constructor(format: "gzip" | "deflate" | "deflate-raw");
+    constructor(format: "gzip" | "deflate" | "deflate-raw" | "brotli");
 }
 /**
  * The **`DecompressionStream`** interface of the Compression Streams API decompresses a stream of data. It implements the same shape as a TransformStream, allowing it to be used in ReadableStream.pipeThrough() and similar methods.
@@ -2605,7 +2607,7 @@ declare class CompressionStream extends TransformStream<ArrayBuffer | ArrayBuffe
  * [MDN Reference](https://developer.mozilla.org/docs/Web/API/DecompressionStream)
  */
 declare class DecompressionStream extends TransformStream<ArrayBuffer | ArrayBufferView, Uint8Array> {
-    constructor(format: "gzip" | "deflate" | "deflate-raw");
+    constructor(format: "gzip" | "deflate" | "deflate-raw" | "brotli");
 }
 /**
  * The **`TextEncoderStream`** interface of the Encoding API converts a stream of strings into bytes in the UTF-8 encoding. It is the streaming equivalent of TextEncoder. It implements the same shape as a TransformStream, allowing it to be used in ReadableStream.pipeThrough() and similar methods.
@@ -2844,6 +2846,12 @@ interface WebSocket extends EventTarget<WebSocketEventMap> {
      * [MDN Reference](https://developer.mozilla.org/docs/Web/API/WebSocket/readyState)
      */
     readyState: number;
+    /**
+     * The **`WebSocket.bufferedAmount`** read-only property returns the number of bytes of data that have been queued using calls to send() but not yet transmitted to the network. This value resets to zero once all queued data has been sent. This value does not reset to zero when the connection is closed; if you keep calling send(), this will continue to climb.
+     *
+     * [MDN Reference](https://developer.mozilla.org/docs/Web/API/WebSocket/bufferedAmount)
+     */
+    bufferedAmount: number;
     /**
      * The **`WebSocket.url`** read-only property returns the absolute URL of the WebSocket as resolved by the constructor.
      *
@@ -3220,6 +3228,11 @@ interface Tracing {
     withActiveSpan<T, A extends unknown[]>(span: Span, callback: (...args: A) => T, ...args: A): T;
     Span: typeof Span;
 }
+interface TracingSpanLink {
+    context: TracingSpanContext;
+    attributes?: Record<string, boolean | number | string | undefined>;
+    droppedAttributesCount?: number;
+}
 declare abstract class Span {
     get isTraced(): boolean;
     spanContext(): TracingSpanContext;
@@ -3244,6 +3257,8 @@ declare abstract class Span {
     updateName(name: string): this;
     setStatus(status: TracingSpanStatus): this;
     end(): void;
+    addLink(link: TracingSpanLink): this;
+    addLinks(links: readonly TracingSpanLink[]): this;
 }
 type TracingSpanStatusCode = "unset" | "ok" | "error";
 interface TracingSpanStatus {
@@ -15192,6 +15207,22 @@ declare namespace TailStream {
         readonly type: "spanUpdate";
         readonly info: SpanUpdateInfo;
     }
+    /** A causal relationship to a span, including spans in another trace. */
+    interface SpanLink {
+        readonly context: {
+            readonly traceId: string;
+            readonly spanId: string;
+            readonly traceFlags: number;
+        };
+        readonly attributes: readonly Attribute[];
+        /** Attributes dropped before this link was recorded. */
+        readonly droppedAttributesCount: number;
+    }
+    /** Links added to the receiver identified by the event's spanContext. */
+    interface SpanLinks {
+        readonly type: "spanLinks";
+        readonly links: readonly SpanLink[];
+    }
     interface DiagnosticChannelEvent {
         readonly type: "diagnosticChannel";
         readonly channel: string;
@@ -15245,7 +15276,7 @@ declare namespace TailStream {
         readonly type: "attributes";
         readonly info: Attribute[];
     }
-    type EventType = Onset | Outcome | SpanOpen | SpanClose | SpanUpdate | DiagnosticChannelEvent | Exception | Log | StreamDiagnostic | Return | Attributes;
+    type EventType = Onset | Outcome | SpanOpen | SpanClose | SpanUpdate | SpanLinks | DiagnosticChannelEvent | Exception | Log | StreamDiagnostic | Return | Attributes;
     // Context in which this trace event lives.
     interface SpanContext {
         // Single id for the entire top-level invocation
@@ -15281,6 +15312,7 @@ declare namespace TailStream {
         spanOpen?: TailEventHandler<SpanOpen>;
         spanClose?: TailEventHandler<SpanClose>;
         spanUpdate?: TailEventHandler<SpanUpdate>;
+        spanLinks?: TailEventHandler<SpanLinks>;
         diagnosticChannel?: TailEventHandler<DiagnosticChannelEvent>;
         exception?: TailEventHandler<Exception>;
         log?: TailEventHandler<Log>;
