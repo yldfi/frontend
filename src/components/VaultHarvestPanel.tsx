@@ -20,6 +20,7 @@ import {
   type HarvestConfig,
 } from "@/config/harvest";
 import { TOKENS } from "@/config/vaults";
+import { fetchTokenPrices } from "@/lib/enso";
 
 const REPORT_TRIGGER_ABI = [{
   name: "strategyReportTrigger", type: "function", stateMutability: "view",
@@ -50,6 +51,7 @@ const STRATEGY_ABI = [
   { name: "tokenMinAmountToSell", type: "function", stateMutability: "view", inputs: [{ name: "token", type: "address" }], outputs: [{ type: "uint256" }] },
 ] as const;
 const AUCTION_ABI = [
+  { name: "version", type: "function", stateMutability: "view", inputs: [], outputs: [{ type: "string" }] },
   { name: "isActive", type: "function", stateMutability: "view", inputs: [{ name: "from", type: "address" }], outputs: [{ type: "bool" }] },
   { name: "available", type: "function", stateMutability: "view", inputs: [{ name: "from", type: "address" }], outputs: [{ type: "uint256" }] },
   { name: "kicked", type: "function", stateMutability: "view", inputs: [{ name: "from", type: "address" }], outputs: [{ type: "uint256" }] },
@@ -88,14 +90,16 @@ type AuctionState = {
   requiredPayment: bigint;
   paymentBalance: bigint;
   paymentAllowance: bigint;
+  canKickSafely: boolean;
 };
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000" as const;
+const CRVUSD_ADDRESS = "0xf939e0a03fb07f59a73314e73794be0e57ac1b4e" as const;
 
 const KNOWN_TOKENS: Record<string, { symbol: string; decimals: number; logo?: string }> = {
   [TOKENS.CVXCRV.toLowerCase()]: { symbol: "cvxCRV", decimals: 18, logo: "/tokens/cvxcrv.png" },
   [TOKENS.CVX.toLowerCase()]: { symbol: "CVX", decimals: 18, logo: "/tokens/cvx.png" },
   [TOKENS.PXCVX.toLowerCase()]: { symbol: "pxCVX", decimals: 18, logo: "/tokens/pxcvx.png" },
-  ["0xf939e0a03fb07f59a73314e73794be0e57ac1b4e"]: { symbol: "crvUSD", decimals: 18, logo: "/tokens/crvusd.png" },
+  [CRVUSD_ADDRESS]: { symbol: "crvUSD", decimals: 18, logo: "/tokens/crvusd.png" },
   ["0xd533a949740bb3306d119cc777fa900ba034cd52"]: { symbol: "CRV", decimals: 18 },
   ["0x6c3f90f043a72fa612cbac8115ee7e52bde6e490"]: { symbol: "3CRV", decimals: 18 },
 };
@@ -197,6 +201,59 @@ function AuctionTimeline({
   );
 }
 
+function parseAuctionStartingPrice(startingPrice: bigint, auctionVersion?: string): number {
+  if (startingPrice <= 0n) return 0;
+  // Yearn Auction v1.0.3/1.0.4 store startingPrice as whole payment tokens; v1.0.5 uses WAD (1e18).
+  return auctionVersion === "1.0.5"
+    ? Number(formatUnits(startingPrice, 18))
+    : Number(startingPrice);
+}
+
+/**
+ * Returns true only when kicking `kickableAmount` starts strictly above current
+ * market value. Fails closed (returns false) if on-chain startingPrice, token
+ * decimals, or USD prices are missing so an unverifiable kick cannot cause an
+ * instant loss to the vault.
+ */
+export function isAuctionKickSafe({
+  kickableAmount,
+  startingPrice,
+  fromDecimals,
+  fromPriceUsd,
+  toPriceUsd,
+  auctionVersion,
+}: {
+  kickableAmount: bigint;
+  startingPrice: bigint;
+  fromDecimals: number | undefined;
+  fromPriceUsd: number;
+  toPriceUsd: number;
+  auctionVersion?: string;
+}): boolean {
+  if (kickableAmount <= 0n) return true;
+  if (
+    startingPrice <= 0n ||
+    fromDecimals === undefined ||
+    !Number.isInteger(fromDecimals) ||
+    fromDecimals < 0 ||
+    fromDecimals > 18 ||
+    !Number.isFinite(fromPriceUsd) ||
+    fromPriceUsd <= 0 ||
+    !Number.isFinite(toPriceUsd) ||
+    toPriceUsd <= 0
+  ) return false;
+
+  const startingWantTokens = parseAuctionStartingPrice(startingPrice, auctionVersion);
+  const kickableTokens = Number(formatUnits(kickableAmount, fromDecimals));
+  if (!Number.isFinite(startingWantTokens) || startingWantTokens <= 0 || !Number.isFinite(kickableTokens) || kickableTokens <= 0) {
+    return false;
+  }
+
+  const initialValueUsd = startingWantTokens * toPriceUsd;
+  const marketValueUsd = kickableTokens * fromPriceUsd;
+  return Number.isFinite(initialValueUsd) && Number.isFinite(marketValueUsd) && initialValueUsd > marketValueUsd;
+}
+
 export function estimateLikelySettlementAt({
   kicked,
   initialAvailable,
@@ -207,6 +264,7 @@ export function estimateLikelySettlementAt({
   fromPriceUsd,
   toPriceUsd,
   endsAt,
+  auctionVersion,
 }: {
   kicked: bigint;
   initialAvailable: bigint;
@@ -217,15 +275,16 @@ export function estimateLikelySettlementAt({
   fromPriceUsd: number;
   toPriceUsd: number;
   endsAt?: number;
+  auctionVersion?: string;
 }): number | undefined {
   if (
     kicked <= 0n || initialAvailable <= 0n || startingPrice <= 0n || stepDuration <= 0n ||
     stepDecayRate <= 0n || stepDecayRate >= 10_000n || fromPriceUsd <= 0 || toPriceUsd <= 0
   ) return undefined;
 
-  // Auction._price applies wdiv(startingPrice * 1e18, scaledAvailable).
-  // startingPrice is an unscaled whole-token value, not payment-token wei.
-  const initialUnitPrice = Number(startingPrice) /
+  // Auction._price applies wdiv(startingPrice * 1e18, scaledAvailable) on v1.0.3/1.0.4,
+  // and wdiv(startingPrice, scaledAvailable) on v1.0.5 where startingPrice is WAD-scaled.
+  const initialUnitPrice = parseAuctionStartingPrice(startingPrice, auctionVersion) /
     Number(formatUnits(initialAvailable, fromDecimals));
   // Match Zaplet's conservative market-crossing estimate by allowing 45 bps
   // for swap slippage and execution costs.
@@ -407,6 +466,14 @@ export function VaultHarvestPanel({ vaultAddress }: { vaultAddress: string }) {
     query: { enabled: !!config?.auctionOutputToken, refetchInterval: 15_000 },
   });
   const { data: auctionAddress, refetch: refetchAuctionAddress } = auctionAddressRead;
+  const auctionVersionRead = useReadContract({
+    address: auctionAddress,
+    abi: AUCTION_ABI,
+    functionName: "version",
+    query: { enabled: !!auctionAddress && auctionAddress !== ZERO_ADDRESS },
+  });
+  const auctionVersion = typeof auctionVersionRead.data === "string" ? auctionVersionRead.data : undefined;
+  const [extraTokenPrices, setExtraTokenPrices] = useState<Record<string, { price: number; decimals?: number }>>({});
   const receipt = useTxReceipt({ hash: txHash });
 
   const rewards = config ? parseRewards(config, readData?.[0]?.status === "success" ? readData[0].result : undefined) : [];
@@ -452,6 +519,56 @@ export function VaultHarvestPanel({ vaultAddress }: { vaultAddress: string }) {
   });
   const { data: auctionStateData, refetch: refetchAuctionState } = auctionStateReads;
 
+  const unknownKickableKey = !config || auctionPreview
+    ? ""
+    : [...new Set(
+        auctionItems
+          .filter((item) => {
+            if (item.amount <= 0n) return false;
+            const lower = item.token.toLowerCase();
+            return (
+              lower !== TOKENS.CVXCRV.toLowerCase() &&
+              lower !== TOKENS.CVX.toLowerCase() &&
+              lower !== TOKENS.PXCVX.toLowerCase() &&
+              lower !== CRVUSD_ADDRESS
+            );
+          })
+          .map((item) => item.token.toLowerCase()),
+      )].sort().join(",");
+
+  useEffect(() => {
+    if (!unknownKickableKey) return;
+    let cancelled = false;
+    const addresses = unknownKickableKey.split(",");
+    const loadPrices = () => {
+      void fetchTokenPrices(addresses)
+        .then((prices) => {
+          if (cancelled) return;
+          setExtraTokenPrices((prev) => {
+            const next = { ...prev };
+            for (const entry of prices) {
+              if (Number.isFinite(entry.price) && entry.price > 0) {
+                next[entry.address.toLowerCase()] = {
+                  price: entry.price,
+                  decimals: entry.decimals,
+                };
+              }
+            }
+            return next;
+          });
+        })
+        .catch(() => {
+          // Fail closed: unpriced tokens remain absent so their kick card stays hidden.
+        });
+    };
+    loadPrices();
+    const interval = setInterval(loadPrices, 60_000);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [unknownKickableKey]);
+
   useEffect(() => {
     const interval = setInterval(() => setCurrentTimestamp(Math.floor(Date.now() / 1000)), 15_000);
     return () => clearInterval(interval);
@@ -473,6 +590,7 @@ export function VaultHarvestPanel({ vaultAddress }: { vaultAddress: string }) {
       requiredPayment: 150n * 10n ** 18n,
       paymentBalance: hasPaymentBalance ? 150n * 10n ** 18n : 0n,
       paymentAllowance: hasPaymentBalance ? 150n * 10n ** 18n : 0n,
+      canKickSafely: true,
       };
     }
     if (!auctionAddress) return {
@@ -488,6 +606,7 @@ export function VaultHarvestPanel({ vaultAddress }: { vaultAddress: string }) {
       requiredPayment: 0n,
       paymentBalance: 0n,
       paymentAllowance: 0n,
+      canKickSafely: false,
     };
     const offset = index * 11;
     const results = auctionStateData;
@@ -509,7 +628,9 @@ export function VaultHarvestPanel({ vaultAddress }: { vaultAddress: string }) {
     const startsAt = kicked > 0n ? Number(kicked) : undefined;
     const endsAt = kicked > 0n && length > 0n ? Number(kicked + length) : undefined;
     const outputToken = config?.auctionOutputToken;
-    const fromToken = KNOWN_TOKENS[auctionItems[index]?.token.toLowerCase()];
+    const item = auctionItems[index];
+    const fromLower = item?.token.toLowerCase();
+    const fromToken = fromLower ? KNOWN_TOKENS[fromLower] : undefined;
     const toToken = outputToken ? KNOWN_TOKENS[outputToken.toLowerCase()] : undefined;
     const tokenPriceUsd = (token: `0x${string}` | undefined): number => {
       if (!token) return 0;
@@ -517,25 +638,35 @@ export function VaultHarvestPanel({ vaultAddress }: { vaultAddress: string }) {
       if (address === TOKENS.CVXCRV.toLowerCase()) return vaultCache?.cvxCrvPrice ?? 0;
       if (address === TOKENS.CVX.toLowerCase()) return vaultCache?.cvxPrice ?? 0;
       if (address === TOKENS.PXCVX.toLowerCase()) return vaultCache?.pxCvxPrice ?? 0;
-      if (address === "0xf939e0a03fb07f59a73314e73794be0e57ac1b4e") return 1;
-      return 0;
+      if (address === CRVUSD_ADDRESS) return 1;
+      return extraTokenPrices[address]?.price ?? 0;
     };
+    const fromPriceUsd = tokenPriceUsd(item?.token);
+    const toPriceUsd = tokenPriceUsd(outputToken);
+    const knownOrFetchedFromDecimals = fromToken?.decimals ?? (fromLower ? extraTokenPrices[fromLower]?.decimals : undefined);
+    const canKickSafely = !auctionVersionRead.isLoading && isAuctionKickSafe({
+      kickableAmount: item?.amount ?? 0n,
+      startingPrice,
+      fromDecimals: knownOrFetchedFromDecimals,
+      fromPriceUsd,
+      toPriceUsd,
+      auctionVersion,
+    });
     const likelySettlesAt = estimateLikelySettlementAt({
       kicked,
       initialAvailable: auctionInfo?.[2] ?? 0n,
       startingPrice,
       stepDuration,
       stepDecayRate,
-      fromDecimals: fromToken?.decimals ?? 18,
-      fromPriceUsd: tokenPriceUsd(auctionItems[index]?.token),
-      toPriceUsd: tokenPriceUsd(outputToken),
+      fromDecimals: knownOrFetchedFromDecimals ?? 18,
+      fromPriceUsd,
+      toPriceUsd,
       endsAt,
+      auctionVersion,
     });
-    const availableTokens = Number(formatUnits(available, fromToken?.decimals ?? 18));
+    const availableTokens = Number(formatUnits(available, knownOrFetchedFromDecimals ?? 18));
     const paymentTokens = Number(formatUnits(amountNeeded, toToken?.decimals ?? 18));
     const auctionRate = availableTokens > 0 && paymentTokens > 0 ? paymentTokens / availableTokens : undefined;
-    const fromPriceUsd = tokenPriceUsd(auctionItems[index]?.token);
-    const toPriceUsd = tokenPriceUsd(outputToken);
     const marketRate = fromPriceUsd > 0 && toPriceUsd > 0 ? fromPriceUsd / toPriceUsd : undefined;
     // getAmountNeeded(from) is the contract's exact cost for everything still available.
     // For a partial take, divide by one more than that rounded-down total so the
@@ -550,7 +681,7 @@ export function VaultHarvestPanel({ vaultAddress }: { vaultAddress: string }) {
         ? amountNeeded
         : ((amountNeeded + 1n) * takeAmount + available - 1n) / available
       : 0n;
-    return { active, available, startsAt, endsAt, likelySettlesAt, auctionRate, marketRate, takeAmount, takePayment, requiredPayment: amountNeeded, paymentBalance, paymentAllowance };
+    return { active, available, startsAt, endsAt, likelySettlesAt, auctionRate, marketRate, takeAmount, takePayment, requiredPayment: amountNeeded, paymentBalance, paymentAllowance, canKickSafely };
   };
 
   const receiptStatus = receipt.data?.status;
@@ -694,6 +825,9 @@ export function VaultHarvestPanel({ vaultAddress }: { vaultAddress: string }) {
           ? { ...liveItem, amount: 2_500n * 10n ** BigInt(KNOWN_TOKENS[liveItem.token.toLowerCase()]?.decimals ?? 18) }
           : auctionPreview === "empty" ? { ...liveItem, amount: 0n } : liveItem;
         const auctionState = getAuctionState(index);
+        if (!auctionState.active && item.amount > 0n && !auctionState.canKickSafely) {
+          return null;
+        }
         const displayedItem = auctionState.active ? { ...item, amount: auctionState.available } : item;
         const fromToken = KNOWN_TOKENS[item.token.toLowerCase()];
         const toToken = config.auctionOutputToken ? KNOWN_TOKENS[config.auctionOutputToken.toLowerCase()] : undefined;
