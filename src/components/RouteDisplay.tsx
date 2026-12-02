@@ -401,22 +401,25 @@ function TokenDisplay({
   amount?: string;
   outputSymbol?: string;
 }) {
-  const showOutput =
+  const showOutputIcon =
     Boolean(outputSymbol) &&
     outputSymbol!.toLowerCase() !== symbol.toLowerCase();
 
   return (
-    <div className="flex flex-wrap items-center gap-1.5">
-      <TokenIcon symbol={symbol} size={18} />
-      {amount && <span className="text-sm mono tabular-nums">{amount}</span>}
-      <span className="text-sm font-medium">{symbol}</span>
-      {showOutput && outputSymbol && (
-        <>
-          <ArrowRight size={12} className="text-[var(--muted-foreground)] opacity-60 flex-shrink-0" />
-          <TokenIcon symbol={outputSymbol} size={16} />
-          <span className="text-sm font-medium">{outputSymbol}</span>
-        </>
-      )}
+    <div className="flex items-center gap-2 min-w-0">
+      <span className="inline-flex items-center gap-1 flex-shrink-0">
+        <TokenIcon symbol={symbol} size={18} />
+        {showOutputIcon && outputSymbol && (
+          <>
+            <ArrowRight size={11} className="text-[var(--muted-foreground)] opacity-60 flex-shrink-0" />
+            <TokenIcon symbol={outputSymbol} size={18} />
+          </>
+        )}
+      </span>
+      <span className="inline-flex items-baseline gap-1.5 min-w-0 truncate">
+        {amount && <span className="text-sm mono tabular-nums flex-shrink-0">{amount}</span>}
+        <span className="text-sm font-medium truncate">{symbol}</span>
+      </span>
     </div>
   );
 }

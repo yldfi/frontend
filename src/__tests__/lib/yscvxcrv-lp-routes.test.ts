@@ -545,4 +545,28 @@ describe("yscvxCRV/CRV LP Option B bundle builders", () => {
       protocol: "Stake DAO",
     });
   });
+
+  it("balances large yscvxCRV zap-in via Curve cvxCRV/CRV bridge when it beats single-sided deposit", async () => {
+    const amountIn = 165_151n * SCALE;
+    const directLp = calcExpectedLpMint(REAL_POOL_STATE, 0n, amountIn);
+    const res = await fetchYscvxCrvLpZapInRoute({
+      fromAddress: USER,
+      inputToken: YSCVXCRV_LP.YSCVXCRV,
+      outputToken: YSCVXCRV_LP.STAKEDAO_VAULT,
+      amountIn: amountIn.toString(),
+      slippage: "100",
+    });
+
+    const outLp = BigInt(res.amountsOut[YSCVXCRV_LP.STAKEDAO_VAULT.toLowerCase()]);
+    expect(outLp).toBeGreaterThan((directLp * 104n) / 100n);
+    const { actions } = mocks.fetchBundle.mock.calls[0][0] as { actions: EnsoBundleAction[] };
+    expect(
+      actions.some((a) => a.protocol === "erc4626" && a.action === "redeem"),
+    ).toBe(true);
+    expect(
+      actions.some(
+        (a) => a.args.address === YSCVXCRV_LP.CURVE_CVXCRV_POOL && a.args.method === "exchange",
+      ),
+    ).toBe(true);
+  });
 });
