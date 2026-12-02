@@ -1,14 +1,15 @@
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useAccount, useReadContract, useReadContracts, useWaitForTransactionReceipt } from "wagmi";
 import { parseUnits, stringToHex } from "viem";
 import { toast } from "sonner";
 
-import { estimateLikelySettlementAt, VaultHarvestPanel } from "@/components/VaultHarvestPanel";
+import { estimateLikelySettlementAt, isAuctionKickSafe, VaultHarvestPanel } from "@/components/VaultHarvestPanel";
 import { PERMISSIONLESS_KEEPER } from "@/config/harvest";
 import { TOKENS, VAULT_ADDRESSES } from "@/config/vaults";
 import { useDirectWriteContract } from "@/hooks/useDirectWriteContract";
 import { useVaultCache } from "@/hooks/useVaultCache";
+import { fetchTokenPrices } from "@/lib/enso";
 
 vi.mock("wagmi", () => ({
   useAccount: vi.fn(),
@@ -20,6 +21,7 @@ vi.mock("@rainbow-me/rainbowkit", () => ({ useConnectModal: () => ({ openConnect
 vi.mock("@/hooks/useDirectWriteContract", () => ({ useDirectWriteContract: vi.fn() }));
 vi.mock("@/hooks/useVaultCache", () => ({ useVaultCache: vi.fn() }));
 vi.mock("@/hooks/useTokenMetadata", () => ({ useTokenMetadata: () => ({ token: null }) }));
+vi.mock("@/lib/enso", () => ({ fetchTokenPrices: vi.fn(async () => []) }));
 vi.mock("sonner", () => ({
   toast: {
     error: vi.fn(),
@@ -35,6 +37,7 @@ const mockUseReadContracts = vi.mocked(useReadContracts);
 const mockUseReceipt = vi.mocked(useWaitForTransactionReceipt);
 const mockUseDirectWrite = vi.mocked(useDirectWriteContract);
 const mockUseVaultCache = vi.mocked(useVaultCache);
+const mockFetchTokenPrices = vi.mocked(fetchTokenPrices);
 const writeContractAsync = vi.fn(async () => "0x123" as `0x${string}`);
 const refetch = vi.fn();
 
@@ -65,6 +68,99 @@ describe("auction market crossing", () => {
   it("omits an estimate without initial inventory or when crossing is after close", () => {
     expect(estimateLikelySettlementAt({ ...params, initialAvailable: 0n })).toBeUndefined();
     expect(estimateLikelySettlementAt({ ...params, endsAt: 1_000_000 + 441 * 36 })).toBeUndefined();
+  });
+});
+
+describe("auction kick safety", () => {
+  it("blocks kicking when starting value is below market (2 Dec 2026 yscvxCRV incident)", () => {
+    expect(isAuctionKickSafe({
+      kickableAmount: parseUnits("96.512402331852477599", 18),
+      startingPrice: 1000n,
+      fromDecimals: 18,
+      fromPriceUsd: 1,
+      toPriceUsd: 0.0719,
+      auctionVersion: "1.0.3",
+    })).toBe(false);
+  });
+
+  it("allows kicking when starting value is strictly above market", () => {
+    expect(isAuctionKickSafe({
+      kickableAmount: parseUnits("50", 18),
+      startingPrice: 1000n,
+      fromDecimals: 18,
+      fromPriceUsd: 1,
+      toPriceUsd: 0.0719,
+      auctionVersion: "1.0.3",
+    })).toBe(true);
+  });
+
+  it("treats exact market parity as unsafe and requires strictly above market", () => {
+    expect(isAuctionKickSafe({
+      kickableAmount: parseUnits("100", 18),
+      startingPrice: 1000n,
+      fromDecimals: 18,
+      fromPriceUsd: 1,
+      toPriceUsd: 0.1,
+    })).toBe(false);
+    expect(isAuctionKickSafe({
+      kickableAmount: parseUnits("99.99", 18),
+      startingPrice: 1000n,
+      fromDecimals: 18,
+      fromPriceUsd: 1,
+      toPriceUsd: 0.1,
+    })).toBe(true);
+  });
+
+  it("handles WAD-scaled startingPrice for Auction v1.0.5", () => {
+    expect(isAuctionKickSafe({
+      kickableAmount: parseUnits("96.5124", 18),
+      startingPrice: parseUnits("1000", 18),
+      fromDecimals: 18,
+      fromPriceUsd: 1,
+      toPriceUsd: 0.0719,
+      auctionVersion: "1.0.5",
+    })).toBe(false);
+    expect(isAuctionKickSafe({
+      kickableAmount: parseUnits("50", 18),
+      startingPrice: parseUnits("1000", 18),
+      fromDecimals: 18,
+      fromPriceUsd: 1,
+      toPriceUsd: 0.0719,
+      auctionVersion: "1.0.5",
+    })).toBe(true);
+  });
+
+  it("normalizes non-18-decimal auction tokens", () => {
+    expect(isAuctionKickSafe({
+      kickableAmount: parseUnits("1000", 6),
+      startingPrice: 100n,
+      fromDecimals: 6,
+      fromPriceUsd: 1,
+      toPriceUsd: 2,
+    })).toBe(false);
+    expect(isAuctionKickSafe({
+      kickableAmount: parseUnits("150", 6),
+      startingPrice: 100n,
+      fromDecimals: 6,
+      fromPriceUsd: 1,
+      toPriceUsd: 2,
+    })).toBe(true);
+  });
+
+  it("fails closed when startingPrice, prices, or decimals are missing or invalid", () => {
+    const base = {
+      kickableAmount: parseUnits("10", 18),
+      startingPrice: 1000n,
+      fromDecimals: 18 as number | undefined,
+      fromPriceUsd: 1,
+      toPriceUsd: 0.1,
+    };
+    expect(isAuctionKickSafe({ ...base, startingPrice: 0n })).toBe(false);
+    expect(isAuctionKickSafe({ ...base, fromPriceUsd: 0 })).toBe(false);
+    expect(isAuctionKickSafe({ ...base, toPriceUsd: 0 })).toBe(false);
+    expect(isAuctionKickSafe({ ...base, fromPriceUsd: Number.NaN })).toBe(false);
+    expect(isAuctionKickSafe({ ...base, fromDecimals: undefined })).toBe(false);
+    expect(isAuctionKickSafe({ ...base, kickableAmount: 0n, startingPrice: 0n, fromPriceUsd: 0 })).toBe(true);
   });
 });
 
@@ -177,15 +273,28 @@ describe("VaultHarvestPanel", () => {
   });
 
   it("shows ysCVX pending cvxCRV and submits report through the permissionless keeper", () => {
-    mockUseReadContracts.mockReturnValue({
-      data: [
-        { status: "success", result: 16413800000000000000n },
-        { status: "success", result: [true, "0x"] },
-        { status: "success", result: 4200000000000000000n },
-      ],
-      isLoading: false,
+    mockUseReadContract.mockImplementation((parameters) => ({
+      data: parameters?.functionName === "auction" ? "0x0000000000000000000000000000000000000001" : undefined,
       refetch,
-    } as unknown as ReturnType<typeof useReadContracts>);
+    }) as unknown as ReturnType<typeof useReadContract>);
+    mockUseReadContracts.mockImplementation((parameters) => {
+      const contracts = parameters?.contracts as readonly { functionName?: string }[] | undefined;
+      return {
+        data: contracts?.[0]?.functionName === "isActive"
+          ? contracts.map(({ functionName }) => {
+            if (functionName === "isActive") return { status: "success", result: false };
+            if (functionName === "startingPrice") return { status: "success", result: 60n };
+            return { status: "success", result: 0n };
+          })
+          : [
+            { status: "success", result: 16413800000000000000n },
+            { status: "success", result: [true, "0x"] },
+            { status: "success", result: 4200000000000000000n },
+          ],
+        isLoading: false,
+        refetch,
+      } as unknown as ReturnType<typeof useReadContracts>;
+    });
 
     render(<VaultHarvestPanel vaultAddress={VAULT_ADDRESSES.YSCVX} />);
 
@@ -484,5 +593,204 @@ describe("VaultHarvestPanel", () => {
     render(<VaultHarvestPanel vaultAddress={VAULT_ADDRESSES.YSCVX} />);
 
     expect(refetch).toHaveBeenCalled();
+  });
+
+  it("hides the auction kick card when kicking would start below market value (yscvxCRV incident)", () => {
+    mockUseVaultCache.mockReturnValue({
+      data: { cvxCrvPrice: 0.0719, cvxPrice: 2.05, pxCvxPrice: 1.9 },
+    } as unknown as ReturnType<typeof useVaultCache>);
+    mockUseReadContract.mockImplementation((parameters) => ({
+      data: parameters?.functionName === "auction"
+        ? "0x5Fb81419f48FeB9C403df43eC1Fd6E035A8dEb60"
+        : parameters?.functionName === "version"
+          ? "1.0.3"
+          : undefined,
+      refetch,
+    }) as unknown as ReturnType<typeof useReadContract>);
+    mockUseReadContracts.mockImplementation((parameters) => {
+      const contracts = parameters?.contracts as readonly { functionName?: string }[] | undefined;
+      return {
+        data: contracts?.[0]?.functionName === "isActive"
+          ? contracts.map(({ functionName }) => {
+            if (functionName === "isActive") return { status: "success", result: false };
+            if (functionName === "startingPrice") return { status: "success", result: 1000n };
+            return { status: "success", result: 0n };
+          })
+          : [
+            { status: "success", result: [] },
+            { status: "success", result: [false, "0x2606a10b"] },
+            { status: "success", result: parseUnits("96.512402331852477599", 18) },
+            { status: "success", result: 1796040911n },
+            { status: "success", result: 259200n },
+          ],
+        isLoading: false,
+        refetch,
+      } as unknown as ReturnType<typeof useReadContracts>;
+    });
+
+    render(<VaultHarvestPanel vaultAddress={VAULT_ADDRESSES.YSCVXCRV} />);
+
+    expect(screen.getByText("Vault strategy rewards")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Start auction" })).toBeNull();
+    expect(screen.queryByLabelText(/Auction route/)).toBeNull();
+  });
+
+  it("shows the auction kick card when kicking starts strictly above market value", () => {
+    mockUseVaultCache.mockReturnValue({
+      data: { cvxCrvPrice: 0.0719, cvxPrice: 2.05, pxCvxPrice: 1.9 },
+    } as unknown as ReturnType<typeof useVaultCache>);
+    mockUseReadContract.mockImplementation((parameters) => ({
+      data: parameters?.functionName === "auction"
+        ? "0x5Fb81419f48FeB9C403df43eC1Fd6E035A8dEb60"
+        : parameters?.functionName === "version"
+          ? "1.0.3"
+          : undefined,
+      refetch,
+    }) as unknown as ReturnType<typeof useReadContract>);
+    mockUseReadContracts.mockImplementation((parameters) => {
+      const contracts = parameters?.contracts as readonly { functionName?: string }[] | undefined;
+      return {
+        data: contracts?.[0]?.functionName === "isActive"
+          ? contracts.map(({ functionName }) => {
+            if (functionName === "isActive") return { status: "success", result: false };
+            if (functionName === "startingPrice") return { status: "success", result: 1000n };
+            return { status: "success", result: 0n };
+          })
+          : [
+            { status: "success", result: [] },
+            { status: "success", result: [false, "0x2606a10b"] },
+            { status: "success", result: parseUnits("50", 18) },
+            { status: "success", result: 1796040911n },
+            { status: "success", result: 259200n },
+          ],
+        isLoading: false,
+        refetch,
+      } as unknown as ReturnType<typeof useReadContracts>;
+    });
+
+    render(<VaultHarvestPanel vaultAddress={VAULT_ADDRESSES.YSCVXCRV} />);
+
+    const button = screen.getByRole("button", { name: "Start auction" });
+    expect(button.hasAttribute("disabled")).toBe(false);
+    fireEvent.click(button);
+    expect(writeContractAsync).toHaveBeenCalledWith(expect.objectContaining({
+      address: VAULT_ADDRESSES.YSCVXCRV,
+      functionName: "kickAuction",
+      args: ["0xf939E0A03FB07F59A73314E73794Be0E57ac1b4E"],
+    }));
+  });
+
+  it("hides the kick card when prices or startingPrice cannot be verified", () => {
+    mockUseVaultCache.mockReturnValue({ data: undefined } as unknown as ReturnType<typeof useVaultCache>);
+    mockUseReadContract.mockImplementation((parameters) => ({
+      data: parameters?.functionName === "auction" ? "0x0000000000000000000000000000000000000001" : undefined,
+      refetch,
+    }) as unknown as ReturnType<typeof useReadContract>);
+    mockUseReadContracts.mockImplementation((parameters) => {
+      const contracts = parameters?.contracts as readonly { functionName?: string }[] | undefined;
+      return {
+        data: contracts?.[0]?.functionName === "isActive"
+          ? contracts.map(({ functionName }) => {
+            if (functionName === "isActive") return { status: "success", result: false };
+            if (functionName === "startingPrice") return { status: "success", result: 60n };
+            return { status: "success", result: 0n };
+          })
+          : [
+            { status: "success", result: 0n },
+            { status: "success", result: [false, "0x2606a10b"] },
+            { status: "success", result: parseUnits("10", 18) },
+          ],
+        isLoading: false,
+        refetch,
+      } as unknown as ReturnType<typeof useReadContracts>;
+    });
+
+    render(<VaultHarvestPanel vaultAddress={VAULT_ADDRESSES.YSCVX} />);
+
+    expect(screen.queryByRole("button", { name: "Start auction" })).toBeNull();
+  });
+
+  it("keeps an already-active auction visible even if startingPrice is below current lot market value", () => {
+    const kicked = BigInt(Math.floor(Date.now() / 1000) - 60);
+    mockUseVaultCache.mockReturnValue({
+      data: { cvxCrvPrice: 0.0719, cvxPrice: 2.05, pxCvxPrice: 1.9 },
+    } as unknown as ReturnType<typeof useVaultCache>);
+    mockUseReadContract.mockImplementation((parameters) => ({
+      data: parameters?.functionName === "auction" ? "0x5Fb81419f48FeB9C403df43eC1Fd6E035A8dEb60" : undefined,
+      refetch,
+    }) as unknown as ReturnType<typeof useReadContract>);
+    mockUseReadContracts.mockImplementation((parameters) => {
+      const contracts = parameters?.contracts as readonly { functionName?: string }[] | undefined;
+      const available = parseUnits("96.5124", 18);
+      return {
+        data: contracts?.[0]?.functionName === "isActive"
+          ? contracts.map(({ functionName }) => {
+            if (functionName === "isActive") return { status: "success", result: true };
+            if (functionName === "available") return { status: "success", result: available };
+            if (functionName === "kicked") return { status: "success", result: kicked };
+            if (functionName === "auctionLength") return { status: "success", result: 86400n };
+            if (functionName === "startingPrice") return { status: "success", result: 1000n };
+            if (functionName === "stepDuration") return { status: "success", result: 36n };
+            if (functionName === "stepDecayRate") return { status: "success", result: 50n };
+            if (functionName === "auctions") return { status: "success", result: [kicked, 1n, available] };
+            if (functionName === "getAmountNeeded") return { status: "success", result: parseUnits("1000", 18) };
+            return { status: "success", result: 0n };
+          })
+          : [
+            { status: "success", result: [] },
+            { status: "success", result: [false, "0x2606a10b"] },
+            { status: "success", result: 0n },
+          ],
+        isLoading: false,
+        refetch,
+      } as unknown as ReturnType<typeof useReadContracts>;
+    });
+
+    render(<VaultHarvestPanel vaultAddress={VAULT_ADDRESSES.YSCVXCRV} />);
+
+    expect(screen.getByText("Auction in progress")).toBeTruthy();
+  });
+
+  it("hides only below-market reward tokens on yspxCVX using fetched prices and decimals", async () => {
+    const USDC = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48" as const;
+    mockFetchTokenPrices.mockResolvedValue([
+      { chainId: 1, address: USDC, price: 1, decimals: 6, symbol: "USDC" },
+    ]);
+    mockUseVaultCache.mockReturnValue({
+      data: { cvxCrvPrice: 0.08, cvxPrice: 2, pxCvxPrice: 2 },
+    } as unknown as ReturnType<typeof useVaultCache>);
+    mockUseReadContract.mockImplementation((parameters) => ({
+      data: parameters?.functionName === "auction" ? "0x0000000000000000000000000000000000000001" : undefined,
+      refetch,
+    }) as unknown as ReturnType<typeof useReadContract>);
+    mockUseReadContracts.mockImplementation((parameters) => {
+      const contracts = parameters?.contracts as readonly { functionName?: string }[] | undefined;
+      return {
+        data: contracts?.[0]?.functionName === "isActive"
+          ? contracts.map(({ functionName }) => {
+            if (functionName === "isActive") return { status: "success", result: false };
+            // 100 pxCVX * $2 = $200 starting value
+            if (functionName === "startingPrice") return { status: "success", result: 100n };
+            return { status: "success", result: 0n };
+          })
+          : [
+            { status: "success", result: [[], []] },
+            { status: "success", result: [false, "0x2606a10b"] },
+            // 150 USDC ($150 < $200, safe) and 3000 cvxCRV ($240 > $200, unsafe)
+            { status: "success", result: [[USDC, TOKENS.CVXCRV], [parseUnits("150", 6), parseUnits("3000", 18)]] },
+          ],
+        isLoading: false,
+        refetch,
+      } as unknown as ReturnType<typeof useReadContracts>;
+    });
+
+    render(<VaultHarvestPanel vaultAddress={VAULT_ADDRESSES.YSPXCVX} />);
+
+    // cvxCRV ($240 > $200) stays hidden immediately; USDC appears once priced ($150 < $200).
+    expect(screen.queryByLabelText("Auction route cvxCRV to pxCVX")).toBeNull();
+    await waitFor(() => {
+      expect(screen.getAllByRole("button", { name: "Start auction" })).toHaveLength(1);
+    });
+    expect(screen.queryByLabelText("Auction route cvxCRV to pxCVX")).toBeNull();
   });
 });
