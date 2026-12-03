@@ -1,8 +1,25 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createPublicClient, encodeAbiParameters, fallback, formatUnits, http, keccak256, pad, parseAbiParameters, toHex, type Chain } from "viem";
 import { getAllRpcUrls, rpcAuthHeaderFor, RPC_URL_LIST } from "@/config/rpc";
-import { TOKENS, VAULT_ADDRESSES, getVaultByAddress, LLAMA_AIRFORCE, CONCENTRATOR, CURVE_SAVINGS, ASYMMETRY } from "@/config/vaults";
-import { fetchTokenPricesDirect, ENSO_ROUTER_V2, MORPHO_BUNDLER3_ADDRESS } from "@/lib/enso";
+import {
+  TOKENS,
+  VAULT_ADDRESSES,
+  YSCVXCRV_LP,
+  getVaultByAddress,
+  getYscvxCrvLpTarget,
+  LLAMA_AIRFORCE,
+  CONCENTRATOR,
+  CURVE_SAVINGS,
+  ASYMMETRY,
+} from "@/config/vaults";
+import {
+  computeYscvxCrvLpUsdPrice,
+  fetchTokenPricesDirect,
+  readTargetLpPricePerShare,
+  readYscvxCrvPoolState,
+  ENSO_ROUTER_V2,
+  MORPHO_BUNDLER3_ADDRESS,
+} from "@/lib/enso";
 import { CRVUSD_ADDRESS, USDC_ADDRESS, YVUSDC1_ADDRESS } from "@/config/addresses";
 import { ERC4626_ABI } from "@/lib/abis";
 import {
@@ -982,9 +999,21 @@ export async function POST(request: NextRequest) {
   // Each dependency is bounded independently so partial pricing survives failures.
   const pricingBudget = Math.max(0, Math.min(ENRICH_TIMEOUT_MS, totalDeadline - Date.now()));
   const pricingDeadline = Date.now() + pricingBudget;
-  const priceAddresses = [...new Set(processedChanges.map(c =>
-    (lookupVault(c.address)?.underlying ?? c.address).toLowerCase()
-  ))];
+  const uniqueLpTargets = [
+    ...new Map(
+      processedChanges
+        .map(c => getYscvxCrvLpTarget(c.address))
+        .filter((t): t is NonNullable<typeof t> => t !== undefined)
+        .map(t => [t.address.toLowerCase(), t]),
+    ).values(),
+  ];
+  const lpTargetAddrs = new Set(uniqueLpTargets.map(t => t.address.toLowerCase()));
+  const priceAddresses = [...new Set([
+    ...processedChanges
+      .filter(c => !lpTargetAddrs.has(c.address.toLowerCase()))
+      .map(c => (lookupVault(c.address)?.underlying ?? c.address).toLowerCase()),
+    ...(uniqueLpTargets.length > 0 ? [YSCVXCRV_LP.CRV.toLowerCase(), TOKENS.CVXCRV.toLowerCase()] : []),
+  ])];
   const loadPrices = async (addresses: string[]) => {
     const remaining = pricingDeadline - Date.now();
     if (remaining <= 0 || addresses.length === 0) return [];
@@ -1011,16 +1040,62 @@ export async function POST(request: NextRequest) {
       return [];
     }
   })();
+  const fetchEnsoPrice = async (address: string) => {
+    const lower = address.toLowerCase();
+    const batch = await priceData;
+    const prices = isolatedPrices.has(lower) ? await isolatedPrices.get(lower)! : batch;
+    const priced = prices.find(p => p.address.toLowerCase() === lower);
+    if (priced || priceAddresses.includes(lower)) return priced?.price;
+    // Newly discovered underlying, or direct share quote after NAV failure.
+    return (await loadPrices([lower])).find(p => p.address.toLowerCase() === lower)?.price;
+  };
+  // Price yscvxCRV/CRV LP and its 4 gauge/vault wrappers using live on-chain
+  // pool reserves + yscvxCRV.convertToAssets(1e18), matching the quote card.
+  const yscvxCrvPoolNav = uniqueLpTargets.length > 0
+    ? (async () => {
+        const remaining = pricingDeadline - Date.now();
+        if (remaining <= 0) return null;
+        try {
+          const [state, ppsList] = await withTimeout(
+            Promise.all([
+              readYscvxCrvPoolState(),
+              Promise.all(uniqueLpTargets.map(t => readTargetLpPricePerShare(t))),
+            ]),
+            remaining,
+            "curve_lp_nav",
+          );
+          const ppsByAddr = new Map<string, bigint>();
+          uniqueLpTargets.forEach((t, idx) => ppsByAddr.set(t.address.toLowerCase(), ppsList[idx]));
+          return { state, ppsByAddr };
+        } catch {
+          return null;
+        }
+      })()
+    : null;
   let assetChanges = await enrichSimulationPrices(processedChanges, {
     timeoutMs: pricingBudget,
-    fetchPrice: async (address) => {
-      const batch = await priceData;
-      const prices = isolatedPrices.has(address) ? await isolatedPrices.get(address)! : batch;
-      const priced = prices.find(p => p.address.toLowerCase() === address.toLowerCase());
-      if (priced || priceAddresses.includes(address.toLowerCase())) return priced?.price;
-      // Newly discovered underlying, or direct share quote after NAV failure.
-      return (await loadPrices([address])).find(p => p.address.toLowerCase() === address.toLowerCase())?.price;
-    },
+    fetchPrice: fetchEnsoPrice,
+    resolveOverridePrice: yscvxCrvPoolNav
+      ? async (address) => {
+          const lower = address.toLowerCase();
+          if (!lpTargetAddrs.has(lower)) return undefined;
+          const [nav, crvUsd, cvxCrvUsd] = await Promise.all([
+            yscvxCrvPoolNav,
+            fetchEnsoPrice(YSCVXCRV_LP.CRV),
+            fetchEnsoPrice(TOKENS.CVXCRV),
+          ]);
+          if (!nav || !validSimulationUsd(crvUsd) || !validSimulationUsd(cvxCrvUsd)) {
+            return undefined;
+          }
+          const usd = computeYscvxCrvLpUsdPrice({
+            state: nav.state,
+            crvUsd: crvUsd!,
+            cvxCrvUsd: cvxCrvUsd!,
+            targetPps: nav.ppsByAddr.get(lower),
+          });
+          return usd > 0 ? usd : undefined;
+        }
+      : undefined,
     knownVault: lookupVault,
     lookupVault: discoverSimulationVault,
     convertToAssets: (address, rawAmount) => getPublicClient().readContract({
