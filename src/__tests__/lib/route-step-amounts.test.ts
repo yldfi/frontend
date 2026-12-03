@@ -1045,6 +1045,15 @@ describe("route step amounts", () => {
       expect(reported).toBe((BigInt(unrestricted.amountIn[0]) * 985n) / 1000n);
     });
 
+    it("the restricted estimate refuses to quote when Enso has no dynamic-input-safe aggregator", async () => {
+      mockGetAggregators.mockResolvedValue(["0x", "kyberswap"]);
+      ensoModule.resetEnsoAggregatorCache();
+      const { fetchRestrictedDynamicInputEstimate } = await import("@/lib/enso/api");
+      await expect(
+        fetchRestrictedDynamicInputEstimate({ fromAddress: TEST_WALLET, tokenIn: TOKENS.CVX, tokenOut: USDC_ADDRESS, amountIn: amount }),
+      ).rejects.toThrow(/no dynamic-input-safe aggregator/);
+    });
+
     it("falls back to the unrestricted estimate minus the route floor's tolerance when the restricted quote is unavailable", async () => {
       // The restricted quote (and its /route fallback) is refused; unrestricted quotes keep working.
       const unrestrictedQuote = mockGetRouteData.getMockImplementation()!;

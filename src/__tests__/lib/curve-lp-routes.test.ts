@@ -297,6 +297,15 @@ describe("Curve LP registry probe failures", () => {
     expect(mocks.rpcWithFallback.mock.calls.length).toBeGreaterThan(callsAfterFirst);
   });
 
+  it("does not cache 'not a Curve LP' when the probe reply cannot be decoded", async () => {
+    const actual = await registry();
+    mocks.rpcWithFallback.mockResolvedValue({ result: "0x1234" });
+    expect(await actual.resolveVerifiedCurveLpTarget(LP)).toBeNull();
+    const calls = mocks.rpcWithFallback.mock.calls.length;
+    expect(await actual.resolveVerifiedCurveLpTarget(LP)).toBeNull();
+    expect(mocks.rpcWithFallback.mock.calls.length).toBeGreaterThan(calls);
+  });
+
   it("still caches a genuine 'not a Curve LP' answer", async () => {
     const actual = await registry();
     mocks.rpcWithFallback.mockResolvedValue({ result: encodeTuple(Array.from({ length: 8 }, () => NO)) });

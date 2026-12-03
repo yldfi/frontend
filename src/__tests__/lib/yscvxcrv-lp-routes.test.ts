@@ -800,6 +800,28 @@ describe("yscvxCRV/CRV LP Option B bundle builders", () => {
     expect(actions.some((a) => a.args.method === "exchange")).toBe(true);
   });
 
+  it.each([
+    ["yscvxCRV", YSCVXCRV_LP.YSCVXCRV],
+    ["cvxCRV", TOKENS.CVXCRV],
+  ])("builds a single-sided %s zap-in when the balanced split collapses (the pool holds almost no CRV)", async (_label, inputToken) => {
+    // CRV is under 0.25% of the pool's value, so the balanced route would be the same single-sided deposit.
+    mocks.readYscvxCrvPoolState.mockResolvedValue({
+      ...REAL_POOL_STATE,
+      balances: [1n * SCALE, 200_000n * SCALE],
+      totalSupply: 100_000n * SCALE,
+    });
+    await fetchYscvxCrvLpZapInRoute({
+      fromAddress: USER,
+      inputToken,
+      outputToken: YSCVXCRV_LP.STAKEDAO_VAULT,
+      amountIn: (10_000n * SCALE).toString(),
+      slippage: "100",
+    });
+    const { actions } = mocks.fetchBundle.mock.calls[0][0] as { actions: EnsoBundleAction[] };
+    expect(actions.some((a) => a.args.method === "add_liquidity")).toBe(true);
+    expect(actions.some((a) => a.args.method === "exchange" || (a.protocol === "erc4626" && a.action === "redeem"))).toBe(false);
+  });
+
   it("refuses a collapsed single-sided CRV zap-in that would push the pool's yscvxCRV bid off market", async () => {
     // A CRV-heavy pool: the balanced split keeps all the CRV, so the zap-in is a single-sided CRV deposit.
     mocks.readYscvxCrvPoolState.mockResolvedValue({
