@@ -217,11 +217,19 @@ describe("quoteMaverickCrvToYscvxCrvBatch tick limit", () => {
     return args[4] as number;
   }
 
-  it("sells yscvxCRV (token A) with the maximum tick limit; a zero limit reverts on-chain", async () => {
-    expect(await sentTickLimit(true)).toBe(2_147_483_647);
+  it("sells yscvxCRV (token A) with a bounded upward tick limit; a zero limit reverts and an unbounded one stalls the node", async () => {
+    expect(await sentTickLimit(true)).toBe(10_000);
   });
 
-  it("sells CRV (token B) with the minimum tick limit", async () => {
-    expect(await sentTickLimit(false)).toBe(-2_147_483_648);
+  it("sells CRV (token B) with a bounded downward tick limit", async () => {
+    expect(await sentTickLimit(false)).toBe(-10_000);
+  });
+
+  it("rejects a partial fill (a swap larger than the pool's depth) instead of using it", async () => {
+    // usedIn is 10 of the 12 requested: Maverick stopped at the tick limit
+    mocks.rpcWithFallback.mockResolvedValue({
+      result: `0x${word(10n * SCALE)}${word(4n * SCALE)}${word(100_000n)}`,
+    });
+    expect(await quoteMaverickCrvToYscvxCrvBatch([12n * SCALE], true)).toEqual([{ out: 0n, gasEstimate: 0n }]);
   });
 });

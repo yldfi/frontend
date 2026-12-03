@@ -1880,6 +1880,14 @@ export async function fetchYldVaultToExternalVaultRoute(params: {
     });
   }
 
+  // The share estimate becomes the enforced minimum, so a failed read must stop the route
+  // instead of falling back to a 1:1 guess. Read it before the (billed) bundle compile.
+  const expectedShares = await estimateExternalVaultShares({
+    vaultAddress: params.targetVault,
+    vaultInterface: params.targetInterface,
+    underlyingAmount: totalExpectedTargetUnderlying,
+  });
+
   const bundleResult = await fetchBundle({
     fromAddress: params.fromAddress,
     actions,
@@ -1890,13 +1898,6 @@ export async function fetchYldVaultToExternalVaultRoute(params: {
 
   // ── Step 7: Populate amountsOut manually (skipQuote=true returns empty).
   // ──────────────────────────────────────────────────────────────────────
-  // The share estimate becomes the enforced minimum, so a failed read must stop the route
-  // instead of falling back to a 1:1 guess.
-  const expectedShares = await estimateExternalVaultShares({
-    vaultAddress: params.targetVault,
-    vaultInterface: params.targetInterface,
-    underlyingAmount: totalExpectedTargetUnderlying,
-  });
 
   bundleResult.amountsOut = {
     ...bundleResult.amountsOut,

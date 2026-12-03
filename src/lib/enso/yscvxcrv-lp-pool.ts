@@ -61,8 +61,14 @@ export const DIRECT_DEPOSIT_MAX_UNPRICED_MOVE_BPS = 200n;
 export const GUARD_MAX_LP_SACRIFICE_BPS = 100n;
 /** Extra LP (bps) the balanced route must mint to win when live gas pricing is unavailable. */
 export const BALANCED_FALLBACK_MIN_ADVANTAGE_BPS = 10n;
-const MAVERICK_TICK_LIMIT_SELL_A = 2_147_483_647;
-const MAVERICK_TICK_LIMIT_SELL_B = -2_147_483_648;
+/**
+ * Tick window for Maverick quotes, relative to the pool's active tick region (the kind-15 pool sits near
+ * tick 150). A zero limit reverts when selling token A; an unbounded one (INT32 extremes) makes a swap that
+ * exhausts the pool's liquidity walk empty ticks until the node gives up (seconds, then provider cooldowns).
+ * Within this window a swap larger than the pool's depth returns a partial fill, which the quote rejects.
+ */
+const MAVERICK_TICK_LIMIT_SELL_A = 10_000;
+const MAVERICK_TICK_LIMIT_SELL_B = -10_000;
 /** Fractions of the CRV->yscvxCRV sell leg considered for Maverick V2. */
 export const MAVERICK_SPLIT_CANDIDATES = [0, 10, 25, 50, 75, 100] as const;
 

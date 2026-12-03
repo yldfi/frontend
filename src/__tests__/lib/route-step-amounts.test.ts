@@ -1285,6 +1285,8 @@ describe("route step amounts", () => {
           slippage: "100",
         }),
       ).rejects.toThrow(/Failed to estimate external vault shares/);
+      // the failed preview stops the route before the billed bundle compile
+      expect(mockGetBundleData).not.toHaveBeenCalled();
     });
 
     it("delivers CVX to the user on yspxCVX -> CVX and reports the CVX amount", async () => {
