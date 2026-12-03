@@ -1045,6 +1045,38 @@ describe("route step amounts", () => {
       expect(reported).toBe((BigInt(unrestricted.amountIn[0]) * 985n) / 1000n);
     });
 
+    it.each([
+      ["uCRV -> USDC", () => fetchAnyFromUCrvRoute({ fromAddress: TEST_WALLET, outputToken: USDC_ADDRESS, amountIn: amount, slippage: "50" })],
+      ["mooCvxCVX -> USDC", () => fetchAnyFromBeefyRoute({ fromAddress: TEST_WALLET, beefyVault: BEEFY.MOO_CVX_CVX, beefyVaultUnderlying: TOKENS.CVX, beefyVaultSymbol: "mooCvxCVX", outputToken: USDC_ADDRESS, amountIn: amount, slippage: "50" })],
+    ])("%s reports the restricted quote and keeps the route floor on the standalone estimate", async (_label, build) => {
+      priceRestrictedLower();
+      const bundle = (await build()) as { amountsOut: Record<string, string> };
+      const reported = BigInt(bundle.amountsOut[USDC_ADDRESS.toLowerCase()]);
+      const floor = lastBundleActions().find((a) => a.protocol === "enso" && a.action === "minamountout")!;
+      // standalone estimate = restricted / 0.985; the floor is that estimate minus 5% (slippage 50 bps -> tolerance 5%)
+      const standalone = (reported * 1000n) / 985n;
+      expect(BigInt(String(floor.args.minAmountOut))).toBe((standalone * 9_500n) / 10_000n);
+    });
+
+    it("ysCVX -> yvUSDC-1 prices the target vault's USDC at the restricted quote", async () => {
+      priceRestrictedLower();
+      const bundle = (await fetchYldVaultToExternalVaultRoute({
+        fromAddress: TEST_WALLET,
+        sourceVault: VAULT_ADDRESSES.YSCVX,
+        sourceUnderlying: TOKENS.CVX,
+        targetVault: YVUSDC1_ADDRESS,
+        targetUnderlying: USDC_ADDRESS,
+        targetInterface: "erc4626",
+        targetSymbol: "yvUSDC-1",
+        targetProtocol: "Yearn",
+        amountIn: amount,
+        slippage: "50",
+      })) as { amountsOut: Record<string, string> };
+      const reported = BigInt(bundle.amountsOut[USDC_ADDRESS.toLowerCase()]);
+      const floor = lastBundleActions().find((a) => a.protocol === "enso" && a.action === "minamountout")!;
+      expect(BigInt(String(floor.args.minAmountOut))).toBe((((reported * 1000n) / 985n) * 9_500n) / 10_000n);
+    });
+
     it("the restricted estimate refuses to quote when Enso has no dynamic-input-safe aggregator", async () => {
       mockGetAggregators.mockResolvedValue(["0x", "kyberswap"]);
       ensoModule.resetEnsoAggregatorCache();

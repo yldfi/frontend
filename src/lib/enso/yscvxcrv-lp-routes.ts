@@ -23,6 +23,7 @@ import {
   buildRouteMetadataFromSteps,
   createRouteStep,
   getBufferedSlippageBps,
+  quoteRestrictedFinalLeg,
   rawApproveCallAction,
   rawCallConsumingInput,
   type BundleAmountRef,
@@ -1642,7 +1643,19 @@ export async function fetchYscvxCrvLpZapOutRoute(params: {
           amountIn: expectedSwapIn.toString(),
           slippage,
         });
-        expectedFinalOut = BigInt(standalone.amountOut);
+        // Report what the executed (restricted-aggregator) route is expected to fill; the floor below stays on
+        // the standalone estimate.
+        const standaloneOut = BigInt(standalone.amountOut);
+        expectedFinalOut = BigInt(
+          await quoteRestrictedFinalLeg({
+            fromAddress: params.fromAddress,
+            tokenIn: swapTokenIn,
+            tokenOut: isNativeETH(params.outputToken) ? WETH_ADDRESS : params.outputToken,
+            amountIn: expectedSwapIn.toString(),
+            unrestrictedEstimate: standalone.amountOut,
+            slippage,
+          }),
+        );
         finalProtocol = "Enso";
         const balIdx = pushAction(actions, {
           protocol: "enso",
@@ -1660,7 +1673,7 @@ export async function fetchYscvxCrvLpZapOutRoute(params: {
           },
         });
         appendETHUnwrapIfNeeded(actions, params.outputToken);
-        appendDynamicRouteFloor(actions, routeIdx, expectedFinalOut, slippage);
+        appendDynamicRouteFloor(actions, routeIdx, standaloneOut, slippage);
         steps.push(
           createRouteStep({
             tokenAddress: swapTokenIn,

@@ -22,6 +22,7 @@ import {
   rawApproveCallAction,
   rawCallConsumingInput,
   type BundleAmountRef,
+  quoteRestrictedFinalLeg,
 } from "./bundle-helpers";
 import { ENSO_SHORTCUTS, ETH_ADDRESS, isNativeETH } from "./constants";
 import {
@@ -1069,7 +1070,19 @@ export async function fetchCurveLpZapOutRoute(params: {
       amountIn: expectedCoinOut.toString(),
       slippage,
     });
-    expectedFinalOut = BigInt(standalone.amountOut);
+    // Report what the executed (restricted-aggregator) route is expected to fill; the floor below stays on
+    // the standalone estimate.
+    const standaloneOut = BigInt(standalone.amountOut);
+    expectedFinalOut = BigInt(
+      await quoteRestrictedFinalLeg({
+        fromAddress: params.fromAddress,
+        tokenIn: heavyCoin,
+        tokenOut: isNativeETH(params.outputToken) ? WETH_ADDRESS : params.outputToken,
+        amountIn: expectedCoinOut.toString(),
+        unrestrictedEstimate: standalone.amountOut,
+        slippage,
+      }),
+    );
     finalProtocol = "Enso";
 
     const balIdx = pushAction(actions, {
@@ -1088,7 +1101,7 @@ export async function fetchCurveLpZapOutRoute(params: {
       },
     });
     appendETHUnwrapIfNeeded(actions, params.outputToken);
-    appendDynamicRouteFloor(actions, routeIdx, expectedFinalOut, slippage);
+    appendDynamicRouteFloor(actions, routeIdx, standaloneOut, slippage);
 
     steps.push(
       createRouteStep({

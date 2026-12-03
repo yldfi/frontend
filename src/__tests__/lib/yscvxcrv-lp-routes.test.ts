@@ -46,6 +46,7 @@ const mocks = vi.hoisted(() => ({
   readGasCostPerUnitYscvxCrv: vi.fn(),
   estimateRouteOutput: vi.fn(),
   fetchDynamicInputEstimate: vi.fn(),
+  fetchRestrictedDynamicInputEstimate: vi.fn(),
   fetchBundle: vi.fn(),
 }));
 
@@ -65,6 +66,7 @@ vi.mock("@/lib/enso/yscvxcrv-lp-pool", async (importOriginal) => {
 vi.mock("@/lib/enso/api", () => ({
   estimateRouteOutput: mocks.estimateRouteOutput,
   fetchDynamicInputEstimate: mocks.fetchDynamicInputEstimate,
+  fetchRestrictedDynamicInputEstimate: mocks.fetchRestrictedDynamicInputEstimate,
   fetchBundle: mocks.fetchBundle,
 }));
 
@@ -478,6 +480,21 @@ describe("yscvxCRV/CRV LP Option B bundle builders", () => {
       ),
     ).toBe(true);
     expect(BigInt(res.amountsOut[YSCVXCRV_LP.CRV.toLowerCase()])).toBeGreaterThan(450n * SCALE);
+  });
+
+  it("reports the restricted quote for the Enso leg of a USDC exit and keeps the route floor on the standalone estimate", async () => {
+    mocks.fetchDynamicInputEstimate.mockResolvedValue({ amountOut: "100000000", priceImpact: 0.2, route: [] });
+    mocks.fetchRestrictedDynamicInputEstimate.mockResolvedValue({ amountOut: "98500000", priceImpact: 0.2, route: [] });
+    const res = await fetchYscvxCrvLpZapOutRoute({
+      fromAddress: USER,
+      inputToken: YSCVXCRV_LP.YEARN_VAULT,
+      outputToken: USDC_ADDRESS,
+      amountIn: (1000n * SCALE).toString(),
+      slippage: "50",
+    });
+    expect(res.amountsOut[USDC_ADDRESS.toLowerCase()]).toBe("98500000");
+    const { actions } = mocks.fetchBundle.mock.calls[0][0] as { actions: EnsoBundleAction[] };
+    expect(actions.find((a) => a.protocol === "enso" && a.action === "minamountout")!.args.minAmountOut).toBe("95000000");
   });
 
   it("exits from Yearn V2 vault to USDC via heavy yscvxCRV -> Curve CRV bridge -> Enso route", async () => {
