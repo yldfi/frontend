@@ -24,19 +24,22 @@ export const BALANCED_REDEEM_CURVE_EXTRA_GAS = 625_000n;
 /**
  * Extra gas of a balanced yscvxCRV zap-in over the single-sided deposit when the
  * CRV leg is a Maverick V2 swap (router swap ~150k, plus approval and the
- * balanced add_liquidity wrapper; ~218k measured over a mainnet fork replay).
+ * balanced add_liquidity wrapper). Measured through the real router on a mainnet
+ * fork: +204k (a 10k deposit against a 1k one) and ~218k in an action replay.
  */
 export const BALANCED_MAVERICK_EXTRA_GAS = 220_000n;
 /**
  * Extra gas of a balanced cvxCRV zap-in over the single-sided cvxCRV -> yscvxCRV
  * deposit: one Curve cvxCRV/CRV exchange (~105k) plus the balanced add_liquidity
- * wrapper (~70k measured on the yscvxCRV path). An estimate, not a measurement.
+ * wrapper (~70k). Measured once through the real router on a mainnet fork: +188k
+ * (a 12k deposit against a 2k one).
  */
 export const BALANCED_CVXCRV_EXTRA_GAS = 200_000n;
 /**
  * Gas of the yscvxCRV -> CRV exit legs used to compare venues on zap-out:
  * ERC-4626 redeem (~549k) + Curve cvxCRV/CRV exchange (~105k) + approvals, versus
- * a Maverick router swap (~150k) + approval. Only the difference matters.
+ * a Maverick router swap (~150k) + approval. Only the difference (~500k) matters.
+ * Not measured end to end; the zap-in data puts the same gap at ~405k-450k.
  */
 export const EXIT_REDEEM_CURVE_LEG_GAS = 680_000n;
 export const EXIT_MAVERICK_LEG_GAS = 180_000n;
@@ -53,7 +56,7 @@ export const DIRECT_DEPOSIT_MAX_OVERSHOOT_BPS = 200n;
 export const DIRECT_DEPOSIT_MAX_UNPRICED_MOVE_BPS = 200n;
 /**
  * The price guard may force the balanced route only while it costs at most this
- * much LP (bps) versus the single-sided deposit.
+ * much (bps of the single-sided LP), counting the balanced route's extra gas.
  */
 export const GUARD_MAX_LP_SACRIFICE_BPS = 100n;
 /** Extra LP (bps) the balanced route must mint to win when live gas pricing is unavailable. */
@@ -637,24 +640,28 @@ export function selectYscvxCrvZapInMode(params: {
   if (balancedLp <= 0n || amountIn <= 0n) {
     return { useBalanced: false, reason: "no-balanced-option" };
   }
+  const gasKnown = gasCostPerUnitYscvxCrv !== null && gasCostPerUnitYscvxCrv > 0n;
+  const extraGasLp = gasKnown
+    ? (balancedExtraGas * gasCostPerUnitYscvxCrv * directLp) / amountIn
+    : 0n;
   if (
     params.directOvershootIncreaseBps !== null &&
     params.directOvershootIncreaseBps > DIRECT_DEPOSIT_MAX_OVERSHOOT_BPS
   ) {
-    // The guard must not cost the depositor more than a small LP sacrifice.
+    // The guard must not cost the depositor more than a small sacrifice, counting the
+    // balanced route's extra gas (in LP) when gas pricing is known.
     const floor = (directLp * (10_000n - GUARD_MAX_LP_SACRIFICE_BPS)) / 10_000n;
-    return balancedLp >= floor
+    return balancedLp - extraGasLp >= floor
       ? { useBalanced: true, reason: "price-guard" }
       : { useBalanced: false, reason: "guard-too-costly" };
   }
-  if (gasCostPerUnitYscvxCrv === null || gasCostPerUnitYscvxCrv <= 0n) {
+  if (!gasKnown) {
     return {
       useBalanced:
         balancedLp * 10_000n > directLp * (10_000n + BALANCED_FALLBACK_MIN_ADVANTAGE_BPS),
       reason: "gas-unavailable",
     };
   }
-  const extraGasLp = (balancedExtraGas * gasCostPerUnitYscvxCrv * directLp) / amountIn;
   return { useBalanced: balancedLp > directLp + extraGasLp, reason: "net-of-gas" };
 }
 

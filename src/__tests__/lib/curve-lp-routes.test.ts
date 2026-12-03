@@ -407,35 +407,63 @@ describe("generalized Curve LP route builders", () => {
     ).toBe(true);
   });
 
-  it("refuses a large single-sided zap-in when the swap leg cannot be quoted, but allows a small one", async () => {
-    mocks.resolveVerifiedCurveLpTarget.mockResolvedValue(CRVUSD_USDT_NG_TARGET);
-    mocks.readCurveTwoCoinPoolState.mockResolvedValue({
-      balances: [100_000_000_000n, 900_000n * CURVE_SCALE], // 100k USDT / 900k crvUSD
-      rates: [10n ** 30n, CURVE_SCALE],
+  describe("when the swap leg cannot be quoted", () => {
+    const poolState = {
+      balances: [100_000_000_000n, 900_000n * CURVE_SCALE] as [bigint, bigint], // 100k USDT / 900k crvUSD (heavy)
+      rates: [10n ** 30n, CURVE_SCALE] as [bigint, bigint],
       totalSupply: 1_000_000n * CURVE_SCALE,
-    });
-    mocks.estimateRouteOutput.mockRejectedValue(new Error("Enso unavailable"));
-    mocks.quoteCurveAddLiquidity.mockResolvedValue(900n * CURVE_SCALE);
-
-    await expect(
+    };
+    const zapIn = (inputToken: string, amountIn: string) =>
       fetchCurveLpZapInRoute({
         fromAddress: TEST_USER,
-        inputToken: USDT,
+        inputToken,
         outputToken: CRVUSD_USDT_POOL,
-        amountIn: "10000000000", // 10,000 USDT = 10% of the USDT reserve
+        amountIn,
         slippage: "100",
-      }),
-    ).rejects.toThrow(/Could not quote a balanced zap-in/);
-    expect(mocks.fetchBundle).not.toHaveBeenCalled();
+      });
 
-    await fetchCurveLpZapInRoute({
-      fromAddress: TEST_USER,
-      inputToken: USDT,
-      outputToken: CRVUSD_USDT_POOL,
-      amountIn: "1000000000", // 1,000 USDT = 1% of the reserve
-      slippage: "100",
+    beforeEach(() => {
+      mocks.resolveVerifiedCurveLpTarget.mockResolvedValue(CRVUSD_USDT_NG_TARGET);
+      mocks.readCurveTwoCoinPoolState.mockResolvedValue(poolState);
+      mocks.quoteCurveAddLiquidity.mockResolvedValue(900n * CURVE_SCALE);
     });
-    expect(mocks.fetchBundle).toHaveBeenCalledTimes(1);
+
+    it("refuses a large single-sided deposit into the heavy coin, but allows a small one", async () => {
+      mocks.estimateRouteOutput.mockRejectedValue(new Error("Enso unavailable"));
+      await expect(zapIn(CRVUSD, (100_000n * CURVE_SCALE).toString())).rejects.toThrow(/Could not quote a balanced zap-in/); // 11% of reserve
+      expect(mocks.fetchBundle).not.toHaveBeenCalled();
+      await zapIn(CRVUSD, (1_000n * CURVE_SCALE).toString()); // 0.1% of reserve
+      expect(mocks.fetchBundle).toHaveBeenCalledTimes(1);
+    });
+
+    it("also refuses when the quote resolves to zero instead of throwing", async () => {
+      mocks.estimateRouteOutput.mockResolvedValue("0");
+      await expect(zapIn(CRVUSD, (100_000n * CURVE_SCALE).toString())).rejects.toThrow(/Could not quote a balanced zap-in/);
+    });
+
+    it("refuses when the balanced add_liquidity quote is zero after a good swap quote", async () => {
+      mocks.estimateRouteOutput.mockImplementation(async (_f: string, _in: string, tokenOut: string, amt: string) =>
+        tokenOut.toLowerCase() === USDT.toLowerCase() ? (BigInt(amt) / 10n ** 12n).toString() : amt,
+      );
+      mocks.quoteCurveAddLiquidity.mockResolvedValueOnce(900n * CURVE_SCALE).mockResolvedValueOnce(0n);
+      await expect(zapIn(CRVUSD, (100_000n * CURVE_SCALE).toString())).rejects.toThrow(/Could not quote a balanced zap-in/);
+    });
+
+    it("refuses an arbitrary-input zap-in whose balanced deposit cannot be priced when the heavy-coin deposit is large", async () => {
+      mocks.estimateRouteOutput.mockImplementation(async (_f: string, _in: string, tokenOut: string, amt: string) =>
+        tokenOut.toLowerCase() === USDT.toLowerCase() ? amt : (BigInt(amt) * 10n ** 12n).toString(),
+      );
+      // heavy-only quote succeeds, balanced quote comes back zero
+      mocks.quoteCurveAddLiquidity.mockResolvedValueOnce(900n * CURVE_SCALE).mockResolvedValueOnce(0n);
+      await expect(zapIn(USDC, "200000000000")).rejects.toThrow(/Could not quote a balanced zap-in/); // 200k of a 900k crvUSD reserve
+      expect(mocks.fetchBundle).not.toHaveBeenCalled();
+    });
+
+    it("does not block a deposit into the scarce coin, which moves the pool toward balance", async () => {
+      mocks.estimateRouteOutput.mockRejectedValue(new Error("Enso unavailable"));
+      await zapIn(USDT, "10000000000"); // 10,000 USDT = 10% of the USDT reserve
+      expect(mocks.fetchBundle).toHaveBeenCalledTimes(1);
+    });
   });
 
   it("builds legacy heavy-side Zap Out from Convex DepositToken to ETH with dynamic floor + ETH unwrap", async () => {

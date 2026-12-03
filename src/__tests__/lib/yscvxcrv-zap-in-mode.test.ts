@@ -122,28 +122,24 @@ describe("selectYscvxCrvExitVenue", () => {
 });
 
 describe("selectYscvxCrvZapInMode", () => {
-  it("does not let the price guard force a balanced route that mints much less LP", () => {
-    const directLp = 1_000n * SCALE;
+  it("does not let the price guard force a balanced route that costs more than the bound, counting gas", () => {
+    const base = { amountIn: 1_000n * SCALE, directLp: 1_000n * SCALE, balancedExtraGas: 625_000n, directOvershootIncreaseBps: 900n };
+    // Without gas the bound applies to LP alone.
+    expect(selectYscvxCrvZapInMode({ ...base, balancedLp: (base.directLp * 98n) / 100n, gasCostPerUnitYscvxCrv: null })).toEqual({
+      useBalanced: false,
+      reason: "guard-too-costly",
+    });
+    expect(selectYscvxCrvZapInMode({ ...base, balancedLp: (base.directLp * 9_995n) / 10_000n, gasCostPerUnitYscvxCrv: null })).toEqual({
+      useBalanced: true,
+      reason: "price-guard",
+    });
+    // With cheap gas (~0.6% of the deposit) the guard still forces balanced; at 4 gwei (~4.9%) it does not.
     expect(
-      selectYscvxCrvZapInMode({
-        amountIn: 1_000n * SCALE,
-        directLp,
-        balancedLp: (directLp * 98n) / 100n,
-        balancedExtraGas: 625_000n,
-        gasCostPerUnitYscvxCrv: GAS_4_GWEI,
-        directOvershootIncreaseBps: 900n,
-      }),
-    ).toEqual({ useBalanced: false, reason: "guard-too-costly" });
-    expect(
-      selectYscvxCrvZapInMode({
-        amountIn: 1_000n * SCALE,
-        directLp,
-        balancedLp: (directLp * 9_995n) / 10_000n,
-        balancedExtraGas: 625_000n,
-        gasCostPerUnitYscvxCrv: GAS_4_GWEI,
-        directOvershootIncreaseBps: 900n,
-      }),
+      selectYscvxCrvZapInMode({ ...base, balancedLp: (base.directLp * 9_995n) / 10_000n, gasCostPerUnitYscvxCrv: GAS_0_5_GWEI }),
     ).toEqual({ useBalanced: true, reason: "price-guard" });
+    expect(
+      selectYscvxCrvZapInMode({ ...base, balancedLp: (base.directLp * 9_995n) / 10_000n, gasCostPerUnitYscvxCrv: GAS_4_GWEI }),
+    ).toEqual({ useBalanced: false, reason: "guard-too-costly" });
   });
 
   // LP quotes replayed at block 26,549,292.
@@ -160,10 +156,15 @@ describe("selectYscvxCrvZapInMode", () => {
     ).toEqual({ useBalanced: false, reason: "net-of-gas" });
   });
 
-  it("forces the balanced route for the large deposit when direct would push the pool off market, whatever the gas", () => {
+  it("forces the balanced route for the large deposit when direct would push the pool off market, at ordinary gas", () => {
+    // At 4 gwei the extra gas (~0.5% of the deposit) outweighs the +19 bps LP gain, yet the guard still forces balanced.
+    expect(
+      selectYscvxCrvZapInMode({ ...large, balancedExtraGas: redeemGas, gasCostPerUnitYscvxCrv: GAS_4_GWEI, directOvershootIncreaseBps: 638n }),
+    ).toEqual({ useBalanced: true, reason: "price-guard" });
+    // At extreme gas the bound stops it.
     expect(
       selectYscvxCrvZapInMode({ ...large, balancedExtraGas: redeemGas, gasCostPerUnitYscvxCrv: GAS_4_GWEI * 100n, directOvershootIncreaseBps: 638n }),
-    ).toEqual({ useBalanced: true, reason: "price-guard" });
+    ).toEqual({ useBalanced: false, reason: "guard-too-costly" });
   });
 
   it("falls back to the fixed +10 bps LP rule without gas pricing (large deposit +19 bps -> balanced)", () => {
