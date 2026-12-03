@@ -464,6 +464,28 @@ export async function fetchDynamicInputEstimate(
 }
 
 /**
+ * Estimate the output of a runtime-produced balance the way the executable bundle route will price it:
+ * restricted to the dynamic-input-safe aggregators. The unrestricted `fetchDynamicInputEstimate` normally
+ * prices a little better than what the restricted route fills (~1.2-1.5% seen), so an enforced minimum
+ * derived from the unrestricted figure can revert healthy zaps. The calldata is never executed.
+ */
+export async function fetchRestrictedDynamicInputEstimate(
+  params: Omit<EnsoRouteRequest, "ignoreAggregators">,
+): Promise<EnsoQuoteResponse> {
+  const { availableSafeAggregators, ignoreAggregators } = await getDynamicInputAggregatorPolicy();
+  if (availableSafeAggregators.length === 0) {
+    throw new Error("Enso has no dynamic-input-safe aggregator for this route");
+  }
+  return fetchQuote({
+    fromAddress: params.fromAddress,
+    tokenIn: params.tokenIn,
+    tokenOut: params.tokenOut,
+    amountIn: params.amountIn,
+    ignoreAggregators,
+  });
+}
+
+/**
  * Estimate output from an Enso route (for min_dy calculations)
  * Uses the route API to get accurate output estimate
  * @param fromAddress - Wallet address

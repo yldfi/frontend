@@ -3,6 +3,7 @@ import { decodeFunctionData, parseAbi } from "viem";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   DIRECT_DEPOSIT_MAX_OVERSHOOT_BPS,
+  depositDeviationIncreaseBps,
   directDepositBidMoveBps,
   directDepositOvershootIncreaseBps,
   EXIT_MAVERICK_LEG_GAS,
@@ -78,6 +79,40 @@ describe("directDepositOvershootIncreaseBps", () => {
   it("returns zero for a zero amount or missing reference", () => {
     expect(directDepositOvershootIncreaseBps(STATE, 0n, MARKET_BID)).toBe(0n);
     expect(directDepositOvershootIncreaseBps(STATE, 1_000n * SCALE, 0n)).toBe(0n);
+  });
+});
+
+describe("depositDeviationIncreaseBps", () => {
+  // Pool state at the end of block 26,542,192, before a 14,491 CRV single-sided deposit that was backrun.
+  const INCIDENT_STATE: YscvxCrvPoolState = {
+    balances: [4470_001651651402059461n, 98729_319970778380555831n],
+    rates: [1_000000000000000000n, 1_153677003867190498n],
+    A: 50n,
+    ampPrecise: 5000n,
+    fee: 15_000_000n,
+    offpegFeeMultiplier: 20_000_000_000n,
+    adminFee: 5_000_000_000n,
+    totalSupply: 104523_000774202164970153n,
+    yscvxCrvAssetsPerShare: 1_153677003867190498n,
+  };
+
+  it("flags the single-sided CRV deposit that was backrun for ~40% of its value", () => {
+    expect(depositDeviationIncreaseBps(INCIDENT_STATE, [14_491n * SCALE, 0n], MARKET_BID)).toBeGreaterThan(5_000n);
+  });
+
+  it("does not flag a small single-sided CRV deposit or a proportional deposit", () => {
+    expect(depositDeviationIncreaseBps(INCIDENT_STATE, [10n * SCALE, 0n], MARKET_BID)).toBeLessThan(
+      DIRECT_DEPOSIT_MAX_OVERSHOOT_BPS,
+    );
+    // 1,000 yscvxCRV with the CRV it would need to stay at the pool ratio moves the bid by under 1 bp
+    expect(depositDeviationIncreaseBps(INCIDENT_STATE, [45n * SCALE, 1_000n * SCALE], MARKET_BID)).toBeLessThan(10n);
+  });
+
+  it("counts a move toward the market price as zero, whichever side the pool is on", () => {
+    // The incident state's bid (0.476) is above the market exit price (0.4703): a yscvxCRV deposit lowers it toward market.
+    expect(depositDeviationIncreaseBps(INCIDENT_STATE, [0n, 500n * SCALE], MARKET_BID)).toBe(0n);
+    expect(depositDeviationIncreaseBps(INCIDENT_STATE, [0n, 0n], MARKET_BID)).toBe(0n);
+    expect(depositDeviationIncreaseBps(INCIDENT_STATE, [SCALE, 0n], 0n)).toBe(0n);
   });
 });
 

@@ -1012,6 +1012,56 @@ describe("route step amounts", () => {
     });
   });
 
+  describe("illiquid and external vault exits to a token other than CVX or ETH", () => {
+    const amount = (100n * ONE_ETHER).toString();
+    // Unrestricted quotes pay 1.00; the restricted (dynamic-input-safe) aggregators fill 0.985.
+    function priceRestrictedLower() {
+      mockGetRouteData.mockImplementation(async (request: { tokenIn: string[]; tokenOut: string[]; ignoreAggregators?: string[]; amountIn: string[] }) => {
+        const amountIn = BigInt(request.amountIn[0]);
+        const restricted = (request.ignoreAggregators?.length ?? 0) > 0;
+        return {
+          amountOut: restricted ? ((amountIn * 985n) / 1000n).toString() : amountIn.toString(),
+          tx: { to: "0xroute", data: "0x1", value: "0" },
+          route: [{ action: "swap", protocol: "grapher", tokenIn: request.tokenIn, tokenOut: request.tokenOut }],
+        };
+      });
+    }
+
+    it.each([
+      ["lpxCVX -> USDC", () => fetchAnyFromLpxCvxRoute({ fromAddress: TEST_WALLET, outputToken: USDC_ADDRESS, amountIn: amount, slippage: "50" })],
+      ["pxCVX -> USDC", () => fetchAnyFromPxCvxRoute({ fromAddress: TEST_WALLET, outputToken: USDC_ADDRESS, amountIn: amount, slippage: "50" })],
+      ["uCVX -> USDC", () => fetchAnyFromUCvxRoute({ fromAddress: TEST_WALLET, outputToken: USDC_ADDRESS, amountIn: amount, slippage: "50" })],
+    ])("%s reports the final output at the restricted route's quote", async (_label, build) => {
+      priceRestrictedLower();
+      const bundle = (await build()) as { amountsOut: Record<string, string> };
+      const reported = BigInt(bundle.amountsOut[USDC_ADDRESS.toLowerCase()] ?? "0");
+      expect(reported).toBeGreaterThan(0n);
+      const quotes = mockGetRouteData.mock.calls.map(([request]) => request as { tokenOut: string[]; ignoreAggregators?: string[]; amountIn: string[] });
+      const unrestricted = quotes.find((q) => q.tokenOut[0].toLowerCase() === USDC_ADDRESS.toLowerCase() && !(q.ignoreAggregators?.length))!;
+      const restricted = quotes.find((q) => q.tokenOut[0].toLowerCase() === USDC_ADDRESS.toLowerCase() && (q.ignoreAggregators?.length ?? 0) > 0)!;
+      expect(restricted.ignoreAggregators).toEqual(expect.arrayContaining(["0x", "kyberswap"]));
+      expect(restricted.ignoreAggregators).not.toContain("grapher");
+      // Reported = what the executed (restricted) route fills, i.e. 98.5% of the unrestricted figure.
+      expect(reported).toBe((BigInt(unrestricted.amountIn[0]) * 985n) / 1000n);
+    });
+
+    it("falls back to the unrestricted estimate minus the route floor's tolerance when the restricted quote is unavailable", async () => {
+      // The restricted quote (and its /route fallback) is refused; unrestricted quotes keep working.
+      const unrestrictedQuote = mockGetRouteData.getMockImplementation()!;
+      mockGetRouteData.mockImplementation(async (request: { ignoreAggregators?: string[] }) => {
+        if ((request.ignoreAggregators?.length ?? 0) > 0) throw new Error("restricted quote unavailable");
+        return unrestrictedQuote(request as never);
+      });
+      const bundle = (await fetchAnyFromLpxCvxRoute({ fromAddress: TEST_WALLET, outputToken: USDC_ADDRESS, amountIn: amount, slippage: "50" })) as { amountsOut: Record<string, string> };
+      const unrestrictedRequest = mockGetRouteData.mock.calls
+        .map(([r]) => r as { tokenOut: string[]; ignoreAggregators?: string[] })
+        .find((r) => r.tokenOut[0].toLowerCase() === USDC_ADDRESS.toLowerCase() && !(r.ignoreAggregators?.length))!;
+      const unrestrictedOut = BigInt(((await unrestrictedQuote(unrestrictedRequest as never)) as { amountOut: string }).amountOut);
+      // slippage 50 -> tolerance max(5%, 1.5%) = 5%
+      expect(BigInt(bundle.amountsOut[USDC_ADDRESS.toLowerCase()])).toBe((unrestrictedOut * 9_500n) / 10_000n);
+    });
+  });
+
   describe("external vault exits to the vault's own underlying and to ETH", () => {
     const WETH = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2";
     const amount = (100n * ONE_ETHER).toString();

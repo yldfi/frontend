@@ -30,6 +30,7 @@ import {
 } from "./api";
 import {
   appendDynamicRouteFloor,
+  quoteRestrictedFinalLeg,
   appendETHUnwrapIfNeeded,
   buildRouteMetadataFromSteps,
   createRouteStep,
@@ -56,6 +57,11 @@ import { getTokenSymbol } from "./tokens";
 // ============================================================================
 // External ERC4626 Vault → Any Token (universal-zap inputs)
 // ============================================================================
+
+/** Key under which a route reports its final output token (native ETH uses the ETH sentinel address). */
+function finalOutputKey(outputToken: string): string {
+  return (isNativeETH(outputToken) ? ETH_ADDRESS : outputToken).toLowerCase();
+}
 
 /**
  * uCVX → any token. Redeem uCVX for pxCVX, wrap to lpxCVX, Curve swap to CVX,
@@ -156,6 +162,9 @@ export async function fetchAnyFromUCvxRoute(params: {
 
   // 5: CVX → output token. CVX itself is just sent on (Enso has no CVX → CVX route).
   let cvxLegEstimate = "0";
+  // What the executed (restricted-aggregator) route is expected to fill; falls back to a discounted
+  // unrestricted estimate when the restricted quote is unavailable.
+  let finalLegExpected = "0";
   if (outputIsCvx) {
     actions.push({
       protocol: "erc20",
@@ -172,6 +181,14 @@ export async function fetchAnyFromUCvxRoute(params: {
       amountIn: expectedCvx.toString(),
       slippage: params.slippage ?? "100",
     })).amountOut;
+    finalLegExpected = await quoteRestrictedFinalLeg({
+      fromAddress: params.fromAddress,
+      tokenIn: TOKENS.CVX,
+      tokenOut: isNativeETH(params.outputToken) ? WETH_ADDRESS : params.outputToken,
+      amountIn: expectedCvx.toString(),
+      unrestrictedEstimate: cvxLegEstimate,
+      slippage: params.slippage,
+    });
     actions.push({
       protocol: "enso",
       action: "route",
@@ -202,9 +219,11 @@ export async function fetchAnyFromUCvxRoute(params: {
   } else {
     bundleResult.amountsOut = {
       ...bundleResult.amountsOut,
-      // The CVX leg was already quoted above (WETH for ETH outputs); reuse it.
-      ...(isNativeETH(params.outputToken) && !bundleResult.amountsOut?.[ETH_ADDRESS.toLowerCase()] && cvxLegEstimate !== "0"
-        ? { [ETH_ADDRESS.toLowerCase()]: String(cvxLegEstimate) }
+      // The CVX leg was already quoted above (WETH for ETH outputs); report it as the final output the
+      // intent guard binds to. skipQuote leaves amountsOut empty, which made every non-CVX, non-ETH
+      // output (e.g. USDC) fail the guard.
+      ...(finalLegExpected !== "0" && !bundleResult.amountsOut?.[finalOutputKey(params.outputToken)]
+        ? { [finalOutputKey(params.outputToken)]: finalLegExpected }
         : {}),
     };
   }

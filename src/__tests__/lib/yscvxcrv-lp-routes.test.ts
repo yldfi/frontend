@@ -800,6 +800,25 @@ describe("yscvxCRV/CRV LP Option B bundle builders", () => {
     expect(actions.some((a) => a.args.method === "exchange")).toBe(true);
   });
 
+  it("refuses a collapsed single-sided CRV zap-in that would push the pool's yscvxCRV bid off market", async () => {
+    // A CRV-heavy pool: the balanced split keeps all the CRV, so the zap-in is a single-sided CRV deposit.
+    mocks.readYscvxCrvPoolState.mockResolvedValue({
+      ...REAL_POOL_STATE,
+      balances: [100_000n * SCALE, 100n * SCALE],
+      totalSupply: 100_000n * SCALE,
+    });
+    await expect(
+      fetchYscvxCrvLpZapInRoute({
+        fromAddress: USER,
+        inputToken: YSCVXCRV_LP.CRV,
+        outputToken: YSCVXCRV_LP.STAKEDAO_VAULT,
+        amountIn: (10_000n * SCALE).toString(),
+        slippage: "100",
+      }),
+    ).rejects.toThrow(/further from market/);
+    expect(mocks.fetchBundle).not.toHaveBeenCalled();
+  });
+
   it("refines large cvxCRV balanced split under nonlinear Curve slippage so CRV matches exact pool ratio", async () => {
     mocks.quoteCurveCvxCrvToCrv.mockImplementation(async (amt: bigint) => {
       const baseRate = 418_200000000000000n;

@@ -176,7 +176,15 @@ export async function getOptimalPxCvxSwapAmount(totalCvxAmount: string): Promise
     };
   } catch (error) {
     console.error("Error calculating optimal pxCVX swap amount:", error);
-    // On error, mint everything (safe fallback)
+    // The off-chain math is unavailable. Ask the pool itself once: if swapping everything still pays at
+    // least 1:1 there is no reason to forgo the bonus, otherwise (or if the read fails) mint everything,
+    // which is always 1:1.
+    try {
+      const dyForTotal = await getPoolDyOnChain(0, 1, totalAmount);
+      if (dyForTotal >= totalAmount) return { swapAmount: totalAmount, mintAmount: 0n };
+    } catch {
+      // fall through to mint everything
+    }
     return { swapAmount: 0n, mintAmount: totalAmount };
   }
 }

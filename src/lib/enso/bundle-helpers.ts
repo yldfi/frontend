@@ -7,7 +7,7 @@ import { WETH_ADDRESS } from "@/config/addresses";
 import { TOKENS } from "@/config/vaults";
 import { formatTokenAmount } from "@/lib/utils";
 import { assertSafeSlippageBps } from "@/lib/enso-swap-protection";
-import { estimateRouteOutput } from "./api";
+import { estimateRouteOutput, fetchRestrictedDynamicInputEstimate } from "./api";
 import {
   ETH_ADDRESS,
   HYBRID_EXTRA_BUFFER_BPS,
@@ -81,6 +81,46 @@ export function appendTerminalSlippageGuard(
  * little worse (~1.5% on uCRV -> USDC on 10 Nov), so a tight floor would revert
  * healthy zaps. Below the floor the tx reverts (gas only) instead of filling.
  */
+/** Tolerance (bps) of the absolute floor `appendDynamicRouteFloor` adds below the standalone estimate. */
+function dynamicRouteFloorToleranceBps(slippage?: string): bigint {
+  const slippageBps = Number(slippage ?? "100");
+  return BigInt(Math.min(9000, Math.max(500, (Number.isFinite(slippageBps) ? slippageBps : 100) + 100)));
+}
+
+/**
+ * Expected output of the final leg of a dynamic-input bundle (a runtime balance routed through the
+ * restricted aggregators), to report as the route's output so the enforced minimum matches what the
+ * executed route fills. Uses a restricted-aggregator quote (never above the unrestricted estimate);
+ * if that quote is unavailable, falls back to the unrestricted estimate discounted by the same tolerance
+ * as the route's absolute floor, so the outer minimum cannot sit above the floor.
+ */
+export async function quoteRestrictedFinalLeg(params: {
+  fromAddress: string;
+  tokenIn: string;
+  tokenOut: string;
+  amountIn: string;
+  unrestrictedEstimate: string;
+  slippage?: string;
+}): Promise<string> {
+  const unrestricted = BigInt(params.unrestrictedEstimate);
+  if (unrestricted <= 0n) return "0";
+  try {
+    const quote = await fetchRestrictedDynamicInputEstimate({
+      fromAddress: params.fromAddress,
+      tokenIn: params.tokenIn,
+      tokenOut: params.tokenOut,
+      amountIn: params.amountIn,
+      slippage: params.slippage ?? "100",
+    });
+    const restricted = BigInt(quote.amountOut);
+    if (restricted > 0n) return (restricted < unrestricted ? restricted : unrestricted).toString();
+  } catch {
+    // fall through to the discounted estimate
+  }
+  const tolerance = dynamicRouteFloorToleranceBps(params.slippage);
+  return ((unrestricted * (10_000n - tolerance)) / 10_000n).toString();
+}
+
 export function appendDynamicRouteFloor(
   actions: EnsoBundleAction[],
   routeIndex: number,
@@ -93,11 +133,7 @@ export function appendDynamicRouteFloor(
   }
   const estimate = BigInt(standaloneEstimate);
   if (estimate <= 0n) return;
-  const slippageBps = Number(slippage ?? "100");
-  const toleranceBps = BigInt(
-    Math.min(9000, Math.max(500, (Number.isFinite(slippageBps) ? slippageBps : 100) + 100)),
-  );
-  const floor = (estimate * (10000n - toleranceBps)) / 10000n;
+  const floor = (estimate * (10000n - dynamicRouteFloorToleranceBps(slippage))) / 10000n;
   if (floor <= 0n) return;
   // Insert directly after the route so a trailing ETH unwrap stays the final
   // (delivery) action. Splicing shifts later actions, so refuse if any of them

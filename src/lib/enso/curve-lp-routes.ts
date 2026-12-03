@@ -665,9 +665,13 @@ export async function fetchCurveLpZapInRoute(params: {
       coin1PerCoin0Scaled,
     );
 
-    const heavyIdx = heavierPoolCoinIndex(poolState);
+    // The single-sided entry coin: the pool's heavy coin, unless the balanced split collapsed to one leg, in
+    // which case it is the coin whose leg survived (the split prices the coins at market; the heavy coin comes
+    // from the pool's own rates, and the two can disagree if a rate is wrong).
+    const collapsed = forCoin0 === 0n || forCoin1 === 0n;
+    const singleIdx: 0 | 1 = collapsed ? (forCoin0 === 0n ? 1 : 0) : heavierPoolCoinIndex(poolState);
     const heavySingleAmounts: [bigint, bigint] =
-      heavyIdx === 0 ? [full0Out, 0n] : [0n, full1Out];
+      singleIdx === 0 ? [full0Out, 0n] : [0n, full1Out];
 
     const [leg0Out, leg1Out, heavyOnlyLp] = await Promise.all([
       forCoin0 > 0n
@@ -682,8 +686,8 @@ export async function fetchCurveLpZapInRoute(params: {
     if (forCoin0 > 0n && forCoin1 > 0n && balancedLp <= 0n) {
       // The balanced deposit could not be priced: only continue single-sided into the heavy coin
       // when that deposit is a small share of the heavy coin's reserve.
-      const heavyReserve = poolState.balances[heavyIdx];
-      const heavyAmount = heavyIdx === 0 ? full0Out : full1Out;
+      const heavyReserve = poolState.balances[singleIdx];
+      const heavyAmount = singleIdx === 0 ? full0Out : full1Out;
       if (heavyReserve > 0n && (heavyAmount * 10_000n) / heavyReserve > UNQUOTED_DIRECT_MAX_RESERVE_SHARE_BPS) {
         throw new Error(
           `Could not quote a balanced zap-in for ${target.symbol}; a single-sided deposit of this size would move the pool. Try again shortly or use a smaller amount.`,
@@ -700,7 +704,7 @@ export async function fetchCurveLpZapInRoute(params: {
         balancedLp * 10_000n <= heavyOnlyLp * (10_000n + BALANCED_SPLIT_MIN_ADVANTAGE_BPS));
 
     if (useSingleHeavy && heavyOnlyLp > 0n) {
-      const heavyCoin = target.coins[heavyIdx];
+      const heavyCoin = target.coins[singleIdx];
       expectedLp = heavyOnlyLp;
       const minMint = calculateMinDy(expectedLp, totalSlippageBps);
       const swapIdx = pushAction(actions, {
@@ -717,8 +721,8 @@ export async function fetchCurveLpZapInRoute(params: {
       const lpRef = appendCurveAddLiquidityCall({
         actions,
         target,
-        amount0: heavyIdx === 0 ? ref(swapIdx) : "0",
-        amount1: heavyIdx === 1 ? ref(swapIdx) : "0",
+        amount0: singleIdx === 0 ? ref(swapIdx) : "0",
+        amount1: singleIdx === 1 ? ref(swapIdx) : "0",
         minMint,
         receiver: params.fromAddress,
       });

@@ -252,6 +252,94 @@ describe("generic Curve LP math & registry helpers", () => {
   });
 });
 
+describe("Curve LP registry probe failures", () => {
+  const encodeTuple = (items: Array<{ success: boolean; returnData: `0x${string}` }>) =>
+    encodeAbiParameters(
+      [
+        {
+          type: "tuple[]",
+          components: [
+            { name: "success", type: "bool" },
+            { name: "returnData", type: "bytes" },
+          ],
+        },
+      ],
+      [items],
+    );
+  const encAddr = (a: `0x${string}`) => encodeAbiParameters([{ type: "address" }], [a]);
+  const encUint = (n: bigint) => encodeAbiParameters([{ type: "uint256" }], [n]);
+  const encStr = (v: string) => encodeAbiParameters([{ type: "string" }], [v]);
+  const NO = { success: false, returnData: "0x" as `0x${string}` };
+  const ZERO = "0x0000000000000000000000000000000000000000" as const;
+  const LP = "0x3333333333333333333333333333333333333333" as const;
+  const COIN_A = "0x4444444444444444444444444444444444444444" as const;
+  const COIN_B = "0x5555555555555555555555555555555555555555" as const;
+
+  async function registry() {
+    resetCurveLpRegistryCache();
+    return vi.importActual<typeof import("@/lib/enso/curve-lp-registry")>("@/lib/enso/curve-lp-registry");
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.rpcWithFallback.mockReset();
+  });
+
+  it("does not cache 'not a Curve LP' when the probe multicall itself failed", async () => {
+    const actual = await registry();
+    mocks.rpcWithFallback.mockRejectedValue(new Error("rpc down"));
+    expect(await actual.resolveVerifiedCurveLpTarget(LP)).toBeNull();
+    const callsAfterFirst = mocks.rpcWithFallback.mock.calls.length;
+    expect(callsAfterFirst).toBeGreaterThan(0);
+    expect(await actual.resolveVerifiedCurveLpTarget(LP)).toBeNull();
+    expect(mocks.rpcWithFallback.mock.calls.length).toBeGreaterThan(callsAfterFirst);
+  });
+
+  it("still caches a genuine 'not a Curve LP' answer", async () => {
+    const actual = await registry();
+    mocks.rpcWithFallback.mockResolvedValue({ result: encodeTuple(Array.from({ length: 8 }, () => NO)) });
+    expect(await actual.resolveVerifiedCurveLpTarget(LP)).toBeNull();
+    const calls = mocks.rpcWithFallback.mock.calls.length;
+    expect(await actual.resolveVerifiedCurveLpTarget(LP)).toBeNull();
+    expect(mocks.rpcWithFallback.mock.calls.length).toBe(calls);
+  });
+
+  it("treats a pool whose coin decimals() cannot be read as unsupported and does not cache it", async () => {
+    const actual = await registry();
+    const mainProbe = encodeTuple([
+      { success: true, returnData: encAddr(COIN_A) }, // get_pool_from_lp_token -> pool (any non-zero address)
+      NO, NO, NO, NO, NO,
+      { success: true, returnData: encStr("LPX") },
+      { success: true, returnData: encStr("LP X") },
+    ]);
+    const registryProbe = encodeTuple([
+      { success: true, returnData: encUint(2n) },
+      { success: true, returnData: encAddr(ZERO) },
+      { success: true, returnData: encodeAbiParameters([{ type: "address[8]" }], [[COIN_A, COIN_B, ZERO, ZERO, ZERO, ZERO, ZERO, ZERO]]) },
+    ]);
+    // decimals() of coin 1 fails; the pool would otherwise look like a legacy pool
+    const poolProbe = encodeTuple([
+      { success: true, returnData: encUint(6n) },
+      NO,
+      NO,
+      { success: true, returnData: encUint(1n) },
+      { success: true, returnData: encUint(1n) },
+    ]);
+    mocks.rpcWithFallback
+      .mockResolvedValueOnce({ result: mainProbe })
+      .mockResolvedValueOnce({ result: registryProbe })
+      .mockResolvedValueOnce({ result: poolProbe });
+    const resolved = await actual.resolveVerifiedCurveLpTarget(LP);
+    expect(resolved).toMatchObject({ poolVariant: "unsupported", supportsBalancedZap: false });
+
+    // Not cached: the next call probes again.
+    mocks.rpcWithFallback.mockClear();
+    mocks.rpcWithFallback.mockResolvedValue({ result: encodeTuple(Array.from({ length: 8 }, () => NO)) });
+    await actual.resolveVerifiedCurveLpTarget(LP);
+    expect(mocks.rpcWithFallback).toHaveBeenCalled();
+  });
+});
+
 describe("generalized Curve LP route builders", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -457,6 +545,28 @@ describe("generalized Curve LP route builders", () => {
       mocks.quoteCurveAddLiquidity.mockResolvedValueOnce(900n * CURVE_SCALE).mockResolvedValueOnce(0n);
       await expect(zapIn(USDC, "200000000000")).rejects.toThrow(/Could not quote a balanced zap-in/); // 200k of a 900k crvUSD reserve
       expect(mocks.fetchBundle).not.toHaveBeenCalled();
+    });
+
+    it("deposits the coin whose leg survives a collapsed split, even if the pool's rates call the other coin heavy", async () => {
+      // Raw reserves: 1 USDT vs 900k crvUSD, so the market-priced split puts everything in crvUSD (coin 1).
+      // The (wrong) pool rates make USDT look heavy; the old code would have deposited USDT.
+      mocks.readCurveTwoCoinPoolState.mockResolvedValue({
+        balances: [1_000_000n, 900_000n * CURVE_SCALE],
+        rates: [10n ** 36n, CURVE_SCALE],
+        totalSupply: 1_000_000n * CURVE_SCALE,
+      });
+      mocks.estimateRouteOutput.mockImplementation(async (_f: string, _in: string, tokenOut: string, amt: string) =>
+        tokenOut.toLowerCase() === USDT.toLowerCase() ? amt : (BigInt(amt) * 10n ** 12n).toString(),
+      );
+      mocks.quoteCurveAddLiquidity.mockResolvedValue(900n * CURVE_SCALE);
+      await zapIn(USDC, "1000000"); // 1 USDC
+      const actions = mocks.fetchBundle.mock.calls[0][0].actions as EnsoBundleAction[];
+      const route = actions.find((a) => a.protocol === "enso" && a.action === "route")!;
+      expect(route.args.tokenOut).toBe(CRVUSD);
+      const addLiq = actions.find((a) => a.args.method === "add_liquidity")!;
+      const amounts = (addLiq.args.args as unknown[])[0] as unknown[];
+      expect(amounts[0]).toBe("0");
+      expect(amounts[1]).not.toBe("0");
     });
 
     it("refuses a large deposit into the scarce coin too: reserves are not the fair price", async () => {
