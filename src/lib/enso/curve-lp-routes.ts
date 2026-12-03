@@ -74,9 +74,9 @@ const YEARN_V2_WITHDRAW_ABI =
 /** Minimum relative LP advantage (bps) required to add a swap leg over single-sided deposit. */
 const BALANCED_SPLIT_MIN_ADVANTAGE_BPS = 10n;
 /**
- * If the swap leg of a balanced zap-in cannot be quoted, a single-sided deposit into the
- * pool's heavy coin is only built when the input is at most this share (bps) of the pool's
- * reserve of that coin.
+ * If the swap leg of a balanced zap-in cannot be quoted, a single-sided deposit is only built
+ * when the input is at most this share (bps) of the pool's reserve of that coin, whichever coin
+ * it is.
  */
 const UNQUOTED_DIRECT_MAX_RESERVE_SHARE_BPS = 500n;
 
@@ -554,11 +554,11 @@ export async function fetchCurveLpZapInRoute(params: {
         throw new Error(`Failed to quote Curve add_liquidity for ${target.symbol}`);
       }
       // A failed swap quote must not silently turn a large deposit into the worse single-sided route.
-      // Only a deposit into the heavy coin pushes the pool further out of balance.
+      // Either side can be refused: a pool's reserves are not its fair price (a deposit into the
+      // scarce coin of an off-balance pool pushes its price off market and is backrun).
       const inputReserve = poolState.balances[inputCoinIdx];
       if (
         swapQuoteFailed &&
-        heavierPoolCoinIndex(poolState) === inputCoinIdx &&
         inputReserve > 0n &&
         (amountInBig * 10_000n) / inputReserve > UNQUOTED_DIRECT_MAX_RESERVE_SHARE_BPS
       ) {

@@ -459,9 +459,18 @@ describe("generalized Curve LP route builders", () => {
       expect(mocks.fetchBundle).not.toHaveBeenCalled();
     });
 
-    it("does not block a deposit into the scarce coin, which moves the pool toward balance", async () => {
+    it("refuses a large deposit into the scarce coin too: reserves are not the fair price", async () => {
+      // 10,000 USDT is 10% of the scarce USDT reserve. A single-sided deposit of this size into an
+      // off-balance pool pushes its price off market and gets backrun (the yscvxCRV/CRV pool lost
+      // ~40% of a 14.5k CRV single-sided deposit this way).
       mocks.estimateRouteOutput.mockRejectedValue(new Error("Enso unavailable"));
-      await zapIn(USDT, "10000000000"); // 10,000 USDT = 10% of the USDT reserve
+      await expect(zapIn(USDT, "10000000000")).rejects.toThrow(/Could not quote a balanced zap-in/);
+      expect(mocks.fetchBundle).not.toHaveBeenCalled();
+    });
+
+    it("allows a small deposit into the scarce coin", async () => {
+      mocks.estimateRouteOutput.mockRejectedValue(new Error("Enso unavailable"));
+      await zapIn(USDT, "1000000000"); // 1,000 USDT = 1% of the USDT reserve
       expect(mocks.fetchBundle).toHaveBeenCalledTimes(1);
     });
   });
