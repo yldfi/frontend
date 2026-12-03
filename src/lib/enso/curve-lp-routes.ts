@@ -73,6 +73,11 @@ const YEARN_V2_WITHDRAW_ABI =
 
 /** Minimum relative LP advantage (bps) required to add a swap leg over single-sided deposit. */
 const BALANCED_SPLIT_MIN_ADVANTAGE_BPS = 10n;
+/**
+ * If the swap leg of a balanced zap-in cannot be quoted, a single-sided deposit is only
+ * built when the input is at most this share (bps) of the pool's reserve of that coin.
+ */
+const UNQUOTED_DIRECT_MAX_RESERVE_SHARE_BPS = 500n;
 
 function ref(index: number): { useOutputOfCallAt: number } {
   return { useOutputOfCallAt: index };
@@ -498,13 +503,18 @@ export async function fetchCurveLpZapInRoute(params: {
     const directAmounts: [bigint, bigint] =
       inputCoinIdx === 0 ? [amountInBig, 0n] : [0n, amountInBig];
 
+    let swapQuoteFailed = false;
     const [directLp, fullOtherOutStr] = await Promise.all([
       quoteCurveAddLiquidity(target.pool, variant, directAmounts),
       estimateRouteOutput(params.fromAddress, inputCoin, otherCoin, params.amountIn, slippage).catch(
-        () => "0",
+        () => {
+          swapQuoteFailed = true;
+          return "0";
+        },
       ),
     ]);
     const fullOtherOut = BigInt(fullOtherOutStr);
+    if (fullOtherOut <= 0n) swapQuoteFailed = true;
 
     let useBalanced = false;
     let keepAmt = amountInBig;
@@ -540,6 +550,17 @@ export async function fetchCurveLpZapInRoute(params: {
     if (!useBalanced) {
       if (directLp <= 0n) {
         throw new Error(`Failed to quote Curve add_liquidity for ${target.symbol}`);
+      }
+      // A failed swap quote must not silently turn a large deposit into the worse single-sided route.
+      const inputReserve = poolState.balances[inputCoinIdx];
+      if (
+        swapQuoteFailed &&
+        inputReserve > 0n &&
+        (amountInBig * 10_000n) / inputReserve > UNQUOTED_DIRECT_MAX_RESERVE_SHARE_BPS
+      ) {
+        throw new Error(
+          `Could not quote a balanced zap-in for ${target.symbol}; a single-sided deposit of this size would move the pool. Try again shortly or use a smaller amount.`,
+        );
       }
       expectedLp = directLp;
       const minMint = calculateMinDy(expectedLp, totalSlippageBps);

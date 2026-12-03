@@ -407,6 +407,37 @@ describe("generalized Curve LP route builders", () => {
     ).toBe(true);
   });
 
+  it("refuses a large single-sided zap-in when the swap leg cannot be quoted, but allows a small one", async () => {
+    mocks.resolveVerifiedCurveLpTarget.mockResolvedValue(CRVUSD_USDT_NG_TARGET);
+    mocks.readCurveTwoCoinPoolState.mockResolvedValue({
+      balances: [100_000_000_000n, 900_000n * CURVE_SCALE], // 100k USDT / 900k crvUSD
+      rates: [10n ** 30n, CURVE_SCALE],
+      totalSupply: 1_000_000n * CURVE_SCALE,
+    });
+    mocks.estimateRouteOutput.mockRejectedValue(new Error("Enso unavailable"));
+    mocks.quoteCurveAddLiquidity.mockResolvedValue(900n * CURVE_SCALE);
+
+    await expect(
+      fetchCurveLpZapInRoute({
+        fromAddress: TEST_USER,
+        inputToken: USDT,
+        outputToken: CRVUSD_USDT_POOL,
+        amountIn: "10000000000", // 10,000 USDT = 10% of the USDT reserve
+        slippage: "100",
+      }),
+    ).rejects.toThrow(/Could not quote a balanced zap-in/);
+    expect(mocks.fetchBundle).not.toHaveBeenCalled();
+
+    await fetchCurveLpZapInRoute({
+      fromAddress: TEST_USER,
+      inputToken: USDT,
+      outputToken: CRVUSD_USDT_POOL,
+      amountIn: "1000000000", // 1,000 USDT = 1% of the reserve
+      slippage: "100",
+    });
+    expect(mocks.fetchBundle).toHaveBeenCalledTimes(1);
+  });
+
   it("builds legacy heavy-side Zap Out from Convex DepositToken to ETH with dynamic floor + ETH unwrap", async () => {
     mocks.resolveVerifiedCurveLpTarget.mockResolvedValue(CRVUSD_USDC_CVX_TARGET);
     mocks.readCurveTwoCoinPoolState.mockResolvedValue({
