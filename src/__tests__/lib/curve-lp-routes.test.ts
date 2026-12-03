@@ -36,6 +36,7 @@ const mocks = vi.hoisted(() => ({
   fetchBundle: vi.fn(),
   estimateRouteOutput: vi.fn(),
   fetchDynamicInputEstimate: vi.fn(),
+  fetchRestrictedDynamicInputEstimate: vi.fn(),
   rpcWithFallback: vi.fn(),
   resolveVerifiedCurveLpTarget: vi.fn(),
   readCurveTwoCoinPoolState: vi.fn(),
@@ -52,6 +53,7 @@ vi.mock("@/lib/enso/api", () => ({
   fetchBundle: mocks.fetchBundle,
   estimateRouteOutput: mocks.estimateRouteOutput,
   fetchDynamicInputEstimate: mocks.fetchDynamicInputEstimate,
+  fetchRestrictedDynamicInputEstimate: mocks.fetchRestrictedDynamicInputEstimate,
   rpcWithFallback: mocks.rpcWithFallback,
 }));
 
@@ -710,6 +712,8 @@ describe("generalized Curve LP route builders", () => {
     });
     mocks.quoteCurveWithdrawOneCoin.mockResolvedValue(500n * CURVE_SCALE);
     mocks.fetchDynamicInputEstimate.mockResolvedValue({ amountOut: "250000000000000000" });
+    // the executed (restricted-aggregator) route fills a little less than the standalone estimate
+    mocks.fetchRestrictedDynamicInputEstimate.mockResolvedValue({ amountOut: "247000000000000000" });
 
     const res = await fetchCurveLpZapOutRoute({
       fromAddress: TEST_USER,
@@ -735,7 +739,9 @@ describe("generalized Curve LP route builders", () => {
     // Dynamic floor + WETH unwrap to native ETH
     expect(actions.some((a) => a.protocol === "enso" && a.action === "minamountout")).toBe(true);
     expect(actions.some((a) => a.protocol === "wrapped-native" && a.action === "redeem")).toBe(true);
-    expect(res.amountsOut[ETH_ADDRESS.toLowerCase()]).toBe("250000000000000000");
+    // The route reports the restricted quote; the floor stays on the standalone estimate (250e15 x 95%).
+    expect(res.amountsOut[ETH_ADDRESS.toLowerCase()]).toBe("247000000000000000");
+    expect(actions.find((a) => a.protocol === "enso" && a.action === "minamountout")!.args.minAmountOut).toBe("237500000000000000");
   });
 
   it("zaps out of a WETH-heavy pool to ETH by unwrapping the withdrawn WETH instead of routing WETH -> WETH", async () => {
