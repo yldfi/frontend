@@ -599,6 +599,28 @@ export function directDepositOvershootIncreaseBps(
 }
 
 /**
+ * How many bps `amounts` ([CRV, yscvxCRV]) added to the pool push the pool's yscvxCRV bid further from
+ * `referenceBidCrv` (the market exit price of yscvxCRV in CRV, 1e18 scaled), in either direction. A
+ * deposit that moves the bid toward the reference counts as 0. Used where a split collapsed to a
+ * single-sided deposit and there is no balanced route to switch to.
+ */
+export function depositDeviationIncreaseBps(
+  state: YscvxCrvPoolState,
+  amounts: readonly [bigint, bigint],
+  referenceBidCrv: bigint,
+): bigint {
+  if ((amounts[0] <= 0n && amounts[1] <= 0n) || referenceBidCrv <= 0n) return 0n;
+  const deviationBps = (bid: bigint) => {
+    const gap = bid >= referenceBidCrv ? bid - referenceBidCrv : referenceBidCrv - bid;
+    return (gap * 10_000n) / referenceBidCrv;
+  };
+  const before = deviationBps(poolYscvxCrvBidInCrv(state));
+  const after = stableswapExact.calcAddLiquidityExact(toStableLiquidityParams(state), [...amounts]);
+  const afterBps = deviationBps(poolYscvxCrvBidInCrv(state, after.balances));
+  return afterBps > before ? afterBps - before : 0n;
+}
+
+/**
  * How far (bps) a single-sided yscvxCRV deposit of `amountIn` lowers the pool's
  * own yscvxCRV bid, without any external reference price. Used to refuse a
  * single-sided deposit when no balanced route can be quoted.

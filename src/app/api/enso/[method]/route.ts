@@ -704,8 +704,11 @@ export async function POST(
       case "curve-lp": {
         assertAddress(body.address, "address");
         const { resolveVerifiedCurveLpTarget } = await import("@/lib/enso");
-        const target = await resolveVerifiedCurveLpTarget(body.address);
-        return NextResponse.json({ target }, { headers: cors });
+        let incomplete = false;
+        const target = await resolveVerifiedCurveLpTarget(body.address, () => {
+          incomplete = true;
+        });
+        return NextResponse.json({ target, ...(incomplete ? { incomplete: true } : {}) }, { headers: cors });
       }
 
       default:

@@ -365,7 +365,36 @@ const SPLIT_CASES: SplitCase[] = [
     mintAmount: TOTAL,
     verify: () => {
       expect(console.error).toHaveBeenCalledTimes(1);
-      expectNoPoolRead();
+      // The pool itself is asked once for the whole amount; its failure (the mock returns nothing) mints everything.
+      expectPoolDyRead(TOTAL);
+    },
+  },
+  {
+    label: "swaps everything when the pool parameters cannot be fetched but the pool itself pays at least 1:1",
+    total: TOTAL.toString(),
+    arrange: () => {
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      mockGetCryptoSwapParams.mockRejectedValue(new Error("pool parameters unavailable"));
+      mockRpcWithFallback.mockResolvedValue({ result: hexWord(TOTAL + 5n) });
+    },
+    swapAmount: TOTAL,
+    mintAmount: 0n,
+    verify: () => {
+      expectPoolDyRead(TOTAL);
+    },
+  },
+  {
+    label: "mints everything when the pool parameters cannot be fetched and the pool pays less than 1:1",
+    total: TOTAL.toString(),
+    arrange: () => {
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      mockGetCryptoSwapParams.mockRejectedValue(new Error("pool parameters unavailable"));
+      mockRpcWithFallback.mockResolvedValue({ result: hexWord(TOTAL - 1n) });
+    },
+    swapAmount: 0n,
+    mintAmount: TOTAL,
+    verify: () => {
+      expectPoolDyRead(TOTAL);
     },
   },
 ];

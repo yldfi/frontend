@@ -36,7 +36,9 @@ import {
   calcBalancedSplit,
   calcExpectedLpMint,
   calcExpectedWithdrawOneCoin,
+  DIRECT_DEPOSIT_MAX_OVERSHOOT_BPS,
   DIRECT_DEPOSIT_MAX_UNPRICED_MOVE_BPS,
+  depositDeviationIncreaseBps,
   directDepositBidMoveBps,
   directDepositOvershootIncreaseBps,
   heavierCoinIndex,
@@ -328,6 +330,25 @@ function assertDirectDepositAcceptableWithoutBalancedQuote(
 }
 
 /**
+ * When the balanced split collapses to a single-sided deposit (the other leg is under 0.5% of the value) there
+ * is no balanced route to switch to, so refuse a deposit that would still push the pool's yscvxCRV bid more
+ * than DIRECT_DEPOSIT_MAX_OVERSHOOT_BPS further from the market exit price.
+ */
+function assertCollapsedDepositKeepsPoolNearMarket(
+  poolState: YscvxCrvPoolState,
+  amounts: readonly [bigint, bigint],
+  referenceBidCrv: bigint,
+): void {
+  const increase = depositDeviationIncreaseBps(poolState, amounts, referenceBidCrv);
+  if (increase > DIRECT_DEPOSIT_MAX_OVERSHOOT_BPS) {
+    throw new Error(
+      "A single-sided yscvxCRV/CRV zap-in of this size would push the pool price " +
+        `${Number(increase) / 100}% further from market. Try a smaller amount.`,
+    );
+  }
+}
+
+/**
  * Appends on-chain scarce-side ratio cap + Curve add_liquidity + dust sweep.
  *
  * When the pool is yscvxCRV-heavy (current ~96.2% yscvxCRV / ~3.8% CRV), CRV is
@@ -586,6 +607,14 @@ export async function fetchYscvxCrvLpZapInRoute(params: {
 
     if (!useBalanced) {
       if (balancedUnquotable) assertDirectDepositAcceptableWithoutBalancedQuote(poolState, amountInBig);
+      if (!balancedUnquotable && balancedLp === 0n && probeCrvOut > 0n) {
+        // The split collapsed to single-sided: there is no balanced route to switch to.
+        assertCollapsedDepositKeepsPoolNearMarket(
+          poolState,
+          [0n, amountInBig],
+          (probeCrvOut * SCALE) / probeYs,
+        );
+      }
       expectedLp = directLp;
       const minMint = calculateMinDy(expectedLp, totalSlippageBps);
       pushAction(actions, rawApproveCallAction(YSCVXCRV_LP.YSCVXCRV, YSCVXCRV_LP.POOL, params.amountIn));
@@ -780,6 +809,10 @@ export async function fetchYscvxCrvLpZapInRoute(params: {
 
     if (!useBalanced) {
       if (balancedUnquotable) assertDirectDepositAcceptableWithoutBalancedQuote(poolState, fullYs);
+      if (!balancedUnquotable && balancedLp === 0n && probeCrvOut > 0n) {
+        const probeYsCvx = (probeCvx * SCALE) / poolState.yscvxCrvAssetsPerShare;
+        assertCollapsedDepositKeepsPoolNearMarket(poolState, [0n, fullYs], (probeCrvOut * SCALE) / probeYsCvx);
+      }
       expectedLp = directLp;
       const minMint = calculateMinDy(expectedLp, totalSlippageBps);
       const depIdx = pushAction(actions, {
@@ -901,6 +934,11 @@ export async function fetchYscvxCrvLpZapInRoute(params: {
     );
 
     if (sellCrv === 0n) {
+      // The split collapsed to a single-sided CRV deposit (a CRV-heavy pool): refuse one that would push the
+      // pool's yscvxCRV bid off the market exit price (the CRV exit rate is the inverse of the entry rate).
+      if (initRateScaled > 0n) {
+        assertCollapsedDepositKeepsPoolNearMarket(poolState, [amountInBig, 0n], (SCALE * SCALE) / initRateScaled);
+      }
       expectedLp = calcExpectedLpMint(poolState, amountInBig, 0n);
       const minMint = calculateMinDy(expectedLp, totalSlippageBps);
       pushCrvApproveReset(actions, YSCVXCRV_LP.POOL);

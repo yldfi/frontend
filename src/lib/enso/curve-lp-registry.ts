@@ -163,14 +163,24 @@ async function ethCallRaw(to: string, data: string): Promise<string | null> {
 async function multicallTry(
   calls: ReadonlyArray<{ target: `0x${string}`; callData: `0x${string}` }>,
 ): Promise<Array<`0x${string}` | null>> {
-  if (calls.length === 0) return [];
+  return (await multicallProbe(calls)).results;
+}
+
+/**
+ * Like `multicallTry`, but also reports when the multicall itself failed (RPC error or an
+ * undecodable reply) so a caller can tell "the probes said no" from "the probes did not run".
+ */
+async function multicallProbe(
+  calls: ReadonlyArray<{ target: `0x${string}`; callData: `0x${string}` }>,
+): Promise<{ results: Array<`0x${string}` | null>; transportFailed: boolean }> {
+  if (calls.length === 0) return { results: [], transportFailed: false };
   const data = encodeFunctionData({
     abi: MULTICALL3_ABI,
     functionName: "aggregate3",
     args: [calls.map((c) => ({ target: c.target, allowFailure: true, callData: c.callData }))],
   });
   const hex = await ethCallRaw(MULTICALL3, data);
-  if (!hex) return calls.map(() => null);
+  if (!hex) return { results: calls.map(() => null), transportFailed: true };
   try {
     const [results] = decodeAbiParameters(
       [
@@ -184,9 +194,12 @@ async function multicallTry(
       ],
       hex as `0x${string}`,
     );
-    return results.map((r) => (r.success && r.returnData && r.returnData !== "0x" ? r.returnData : null));
+    return {
+      results: results.map((r) => (r.success && r.returnData && r.returnData !== "0x" ? r.returnData : null)),
+      transportFailed: false,
+    };
   } catch {
-    return calls.map(() => null);
+    return { results: calls.map(() => null), transportFailed: true };
   }
 }
 
@@ -316,8 +329,10 @@ async function resolvePoolMetadata(
   coinDecimals: number[];
   poolVariant: CurvePoolVariant;
   supportsBalancedZap: boolean;
+  /** True when a metadata probe did not run or a decimals() read failed: the result must not be cached. */
+  incomplete: boolean;
 }> {
-  const [nCoinsHex, gaugeHex, coinsHex] = await multicallTry([
+  const registryProbe = await multicallProbe([
     {
       target: CURVE_METAREGISTRY,
       callData: encodeFunctionData({ abi: META_REGISTRY_ABI, functionName: "get_n_coins", args: [pool] }),
@@ -331,6 +346,7 @@ async function resolvePoolMetadata(
       callData: encodeFunctionData({ abi: META_REGISTRY_ABI, functionName: "get_coins", args: [pool] }),
     },
   ]);
+  const [nCoinsHex, gaugeHex, coinsHex] = registryProbe.results;
 
   const nCoins = Number(decodeUintResult(nCoinsHex) ?? 0n);
   const gauge = decodeAddressResult(gaugeHex) ?? undefined;
@@ -354,10 +370,11 @@ async function resolvePoolMetadata(
       coinDecimals: coins.map(() => 18),
       poolVariant: "unsupported",
       supportsBalancedZap: false,
+      incomplete: registryProbe.transportFailed,
     };
   }
 
-  const [dec0Hex, dec1Hex, ratesHex, legacyCalcHex, wocHex] = await multicallTry([
+  const poolProbe = await multicallProbe([
     { target: coins[0], callData: encodeFunctionData({ abi: WRAPPER_PROBE_ABI, functionName: "decimals" }) },
     { target: coins[1], callData: encodeFunctionData({ abi: WRAPPER_PROBE_ABI, functionName: "decimals" }) },
     { target: pool, callData: encodeFunctionData({ abi: POOL_VARIANT_PROBE_ABI, functionName: "stored_rates" }) },
@@ -378,13 +395,24 @@ async function resolvePoolMetadata(
       }),
     },
   ]);
+  const [dec0Hex, dec1Hex, ratesHex, legacyCalcHex, wocHex] = poolProbe.results;
 
-  const dec0 = Number(decodeUintResult(dec0Hex) ?? 18n);
-  const dec1 = Number(decodeUintResult(dec1Hex) ?? 18n);
-  const coinDecimals = [
-    dec0 > 0 && dec0 <= 36 ? dec0 : 18,
-    dec1 > 0 && dec1 <= 36 ? dec1 : 18,
-  ];
+  // A coin's decimals() that cannot be read (or is out of range) must not default to 18: that mis-rates
+  // the pool for legacy variants. Treat the pool as unsupported and do not cache the answer.
+  const dec0 = decodeUintResult(dec0Hex);
+  const dec1 = decodeUintResult(dec1Hex);
+  const decimalsValid = (d: bigint | null): d is bigint => d !== null && d > 0n && d <= 36n;
+  if (!decimalsValid(dec0) || !decimalsValid(dec1)) {
+    return {
+      gauge,
+      coins,
+      coinDecimals: coins.map(() => 18),
+      poolVariant: "unsupported",
+      supportsBalancedZap: false,
+      incomplete: true,
+    };
+  }
+  const coinDecimals = [Number(dec0), Number(dec1)];
 
   // Require calc_withdraw_one_coin(uint256, int128) to succeed (rules out CryptoSwap / non-StableSwap pools).
   let poolVariant: CurvePoolVariant = "unsupported";
@@ -410,6 +438,7 @@ async function resolvePoolMetadata(
     coinDecimals,
     poolVariant,
     supportsBalancedZap: poolVariant !== "unsupported",
+    incomplete: registryProbe.transportFailed || poolProbe.transportFailed,
   };
 }
 
@@ -427,6 +456,8 @@ async function resolvePoolMetadata(
  */
 export async function resolveVerifiedCurveLpTarget(
   address: string,
+  /** Called when the answer is incomplete (a probe did not run or metadata could not be read): do not cache it. */
+  onIncomplete?: () => void,
 ): Promise<VerifiedCurveLpTarget | null> {
   if (!/^0x[a-fA-F0-9]{40}$/.test(address)) return null;
   const lower = address.toLowerCase();
@@ -462,6 +493,16 @@ export async function resolveVerifiedCurveLpTarget(
     if (now - cached.at < ttl) return cached.value;
   }
 
+  // A probe that did not run (RPC failure) must not be cached as "not a Curve LP".
+  let probeFailed = false;
+  const probe = async (
+    calls: ReadonlyArray<{ target: `0x${string}`; callData: `0x${string}` }>,
+  ): Promise<Array<`0x${string}` | null>> => {
+    const { results, transportFailed } = await multicallProbe(calls);
+    if (transportFailed) probeFailed = true;
+    return results;
+  };
+
   const addrHex = address as `0x${string}`;
   const [
     directPoolHex,
@@ -472,7 +513,7 @@ export async function resolveVerifiedCurveLpTarget(
     convexOpHex,
     symbolHex,
     nameHex,
-  ] = await multicallTry([
+  ] = await probe([
     {
       target: CURVE_METAREGISTRY,
       callData: encodeFunctionData({
@@ -521,7 +562,7 @@ export async function resolveVerifiedCurveLpTarget(
 
   // 2. Curve Gauge: lp_token() -> MetaRegistry pool -> MetaRegistry.get_gauge(pool) == address
   if (!verified && gaugeLp) {
-    const [poolHex] = await multicallTry([
+    const [poolHex] = await probe([
       {
         target: CURVE_METAREGISTRY,
         callData: encodeFunctionData({
@@ -533,7 +574,7 @@ export async function resolveVerifiedCurveLpTarget(
     ]);
     const pool = decodeAddressResult(poolHex);
     if (pool) {
-      const [regGaugeHex] = await multicallTry([
+      const [regGaugeHex] = await probe([
         {
           target: CURVE_METAREGISTRY,
           callData: encodeFunctionData({
@@ -558,7 +599,7 @@ export async function resolveVerifiedCurveLpTarget(
 
   // 3. Stake DAO V2 RewardVault: ProtocolController.vault(gauge) == address & asset(gauge) == asset
   if (!verified && erc4626Asset && sdGauge) {
-    const [ctrlVaultHex, ctrlAssetHex, poolHex] = await multicallTry([
+    const [ctrlVaultHex, ctrlAssetHex, poolHex] = await probe([
       {
         target: STAKEDAO_CURVE_CONTROLLER,
         callData: encodeFunctionData({
@@ -606,7 +647,7 @@ export async function resolveVerifiedCurveLpTarget(
 
   // 4. Yearn V2 Curve Factory yVault or Yearn V2 Registry yVault
   if (!verified && yearnLp) {
-    const [poolHex] = await multicallTry([
+    const [poolHex] = await probe([
       {
         target: CURVE_METAREGISTRY,
         callData: encodeFunctionData({
@@ -618,7 +659,7 @@ export async function resolveVerifiedCurveLpTarget(
     ]);
     const pool = decodeAddressResult(poolHex);
     if (pool) {
-      const [gaugeHex, regLatestHex] = await multicallTry([
+      const [gaugeHex, regLatestHex] = await probe([
         {
           target: CURVE_METAREGISTRY,
           callData: encodeFunctionData({
@@ -640,7 +681,7 @@ export async function resolveVerifiedCurveLpTarget(
       const regLatest = decodeAddressResult(regLatestHex);
       let factoryMatch = false;
       if (poolGauge) {
-        const [factVaultHex] = await multicallTry([
+        const [factVaultHex] = await probe([
           {
             target: YEARN_V2_CURVE_FACTORY,
             callData: encodeFunctionData({
@@ -671,7 +712,7 @@ export async function resolveVerifiedCurveLpTarget(
     const index = await getConvexDepositTokenIndex();
     const entry = index.get(lower);
     if (entry) {
-      const [poolHex] = await multicallTry([
+      const [poolHex] = await probe([
         {
           target: CURVE_METAREGISTRY,
           callData: encodeFunctionData({
@@ -696,7 +737,8 @@ export async function resolveVerifiedCurveLpTarget(
   }
 
   if (!verified) {
-    targetCache.set(lower, { at: now, value: null });
+    if (probeFailed) onIncomplete?.();
+    else targetCache.set(lower, { at: now, value: null });
     return null;
   }
 
@@ -719,7 +761,8 @@ export async function resolveVerifiedCurveLpTarget(
     name: name ?? symbol ?? `${verified.protocol} Curve LP`,
   };
 
-  targetCache.set(lower, { at: now, value: resolved });
+  if (!poolMeta.incomplete && !probeFailed) targetCache.set(lower, { at: now, value: resolved });
+  else onIncomplete?.();
   return resolved;
 }
 
@@ -772,8 +815,13 @@ export async function fetchVerifiedCurveLpTarget(
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ address }),
       });
-      if (!res.ok) return null;
-      const data = (await res.json()) as { target: VerifiedCurveLpTarget | null };
+      if (!res.ok) {
+        clientTargetCache.delete(lower);
+        return null;
+      }
+      const data = (await res.json()) as { target: VerifiedCurveLpTarget | null; incomplete?: boolean };
+      // An incomplete answer (RPC trouble on the server) must not stick for the whole session.
+      if (data.incomplete) clientTargetCache.delete(lower);
       return data.target ?? null;
     } catch {
       clientTargetCache.delete(lower);

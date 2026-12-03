@@ -31,7 +31,9 @@ import {
   curveTargetSharesToLp,
   heavierPoolCoinIndex,
   quoteCurveAddLiquidity,
+  curveDepositDeviationIncreaseBps,
   quoteCurveWithdrawOneCoin,
+  readCurveExactPoolModel,
   readCurveTargetPricePerShare,
   readCurveTwoCoinPoolState,
   type CurveTwoCoinPoolState,
@@ -42,6 +44,7 @@ import {
   type VerifiedCurveLpTarget,
 } from "./curve-lp-registry";
 import { getTokenSymbol } from "./tokens";
+import { selectYscvxCrvZapInMode } from "./yscvxcrv-lp-pool";
 import {
   fetchYscvxCrvLpMigrateRoute,
   fetchYscvxCrvLpZapInRoute,
@@ -71,8 +74,6 @@ const YEARN_V2_DEPOSIT_ABI =
 const YEARN_V2_WITHDRAW_ABI =
   "function withdraw(uint256 maxShares, address recipient) returns (uint256)";
 
-/** Minimum relative LP advantage (bps) required to add a swap leg over single-sided deposit. */
-const BALANCED_SPLIT_MIN_ADVANTAGE_BPS = 10n;
 /**
  * If the swap leg of a balanced zap-in cannot be quoted, a single-sided deposit is only built
  * when the input is at most this share (bps) of the pool's reserve of that coin, whichever coin
@@ -505,7 +506,7 @@ export async function fetchCurveLpZapInRoute(params: {
       inputCoinIdx === 0 ? [amountInBig, 0n] : [0n, amountInBig];
 
     let swapQuoteFailed = false;
-    const [directLp, fullOtherOutStr] = await Promise.all([
+    const [directLp, fullOtherOutStr, exactModel] = await Promise.all([
       quoteCurveAddLiquidity(target.pool, variant, directAmounts),
       estimateRouteOutput(params.fromAddress, inputCoin, otherCoin, params.amountIn, slippage).catch(
         () => {
@@ -513,9 +514,29 @@ export async function fetchCurveLpZapInRoute(params: {
           return "0";
         },
       ),
+      readCurveExactPoolModel(target, poolState),
     ]);
     const fullOtherOut = BigInt(fullOtherOutStr);
     if (fullOtherOut <= 0n) swapQuoteFailed = true;
+
+    // How far a single-sided deposit would push the pool's price for the input coin further from the market
+    // price (the swap quote), where exact pool maths verified against the pool is available.
+    const inputDxUnit = 10n ** BigInt(target.coinDecimals[inputCoinIdx] ?? 18);
+    // The model is verified against get_dy only; if the add-liquidity maths throws, keep the old rule.
+    let directOvershootBps: bigint | null = null;
+    if (exactModel && fullOtherOut > 0n) {
+      try {
+        directOvershootBps = curveDepositDeviationIncreaseBps(
+          exactModel,
+          directAmounts,
+          inputCoinIdx,
+          inputDxUnit,
+          (inputDxUnit * fullOtherOut) / amountInBig,
+        );
+      } catch {
+        directOvershootBps = null;
+      }
+    }
 
     let useBalanced = false;
     let keepAmt = amountInBig;
@@ -539,12 +560,20 @@ export async function fetchCurveLpZapInRoute(params: {
           inputCoinIdx === 0 ? [keepAmt, legOtherOut] : [legOtherOut, keepAmt];
         balancedLp = await quoteCurveAddLiquidity(target.pool, variant, balAmounts);
         if (balancedLp <= 0n) swapQuoteFailed = true;
-        if (
-          balancedLp > 0n &&
-          (directLp <= 0n ||
-            balancedLp * 10_000n > directLp * (10_000n + BALANCED_SPLIT_MIN_ADVANTAGE_BPS))
-        ) {
-          useBalanced = true;
+        if (balancedLp > 0n) {
+          // directLp <= 0 means the single-sided deposit could not be quoted: balanced is the only option.
+          // Otherwise the +10 bps LP rule applies, and a single-sided deposit that would push the pool off the
+          // market price is refused while balanced costs at most the guard's sacrifice bound.
+          useBalanced =
+            directLp <= 0n ||
+            selectYscvxCrvZapInMode({
+              amountIn: amountInBig,
+              directLp,
+              balancedLp,
+              balancedExtraGas: 0n,
+              gasCostPerUnitYscvxCrv: null,
+              directOvershootIncreaseBps: directOvershootBps,
+            }).useBalanced;
         }
       }
     }
@@ -665,11 +694,15 @@ export async function fetchCurveLpZapInRoute(params: {
       coin1PerCoin0Scaled,
     );
 
-    const heavyIdx = heavierPoolCoinIndex(poolState);
+    // The single-sided entry coin: the pool's heavy coin, unless the balanced split collapsed to one leg, in
+    // which case it is the coin whose leg survived (the split prices the coins at market; the heavy coin comes
+    // from the pool's own rates, and the two can disagree if a rate is wrong).
+    const collapsed = forCoin0 === 0n || forCoin1 === 0n;
+    const singleIdx: 0 | 1 = collapsed ? (forCoin0 === 0n ? 1 : 0) : heavierPoolCoinIndex(poolState);
     const heavySingleAmounts: [bigint, bigint] =
-      heavyIdx === 0 ? [full0Out, 0n] : [0n, full1Out];
+      singleIdx === 0 ? [full0Out, 0n] : [0n, full1Out];
 
-    const [leg0Out, leg1Out, heavyOnlyLp] = await Promise.all([
+    const [leg0Out, leg1Out, heavyOnlyLp, exactModel] = await Promise.all([
       forCoin0 > 0n
         ? estimateRouteOutput(params.fromAddress, params.inputToken, coin0, forCoin0.toString(), slippage).then(BigInt)
         : Promise.resolve(0n),
@@ -677,13 +710,33 @@ export async function fetchCurveLpZapInRoute(params: {
         ? estimateRouteOutput(params.fromAddress, params.inputToken, coin1, forCoin1.toString(), slippage).then(BigInt)
         : Promise.resolve(0n),
       quoteCurveAddLiquidity(target.pool, variant, heavySingleAmounts),
+      readCurveExactPoolModel(target, poolState),
     ]);
     const balancedLp = await quoteCurveAddLiquidity(target.pool, variant, [leg0Out, leg1Out]);
+    // How far the single-sided deposit would push the pool's price for the entry coin further from the market
+    // price (the two swap quotes), where exact pool maths verified against the pool is available.
+    const singleFullOut = singleIdx === 0 ? full0Out : full1Out;
+    const otherFullOut = singleIdx === 0 ? full1Out : full0Out;
+    const singleDxUnit = 10n ** BigInt(target.coinDecimals[singleIdx] ?? 18);
+    let singleOvershootBps: bigint | null = null;
+    if (exactModel && singleFullOut > 0n && otherFullOut > 0n) {
+      try {
+        singleOvershootBps = curveDepositDeviationIncreaseBps(
+          exactModel,
+          heavySingleAmounts,
+          singleIdx,
+          singleDxUnit,
+          (singleDxUnit * otherFullOut) / singleFullOut,
+        );
+      } catch {
+        singleOvershootBps = null;
+      }
+    }
     if (forCoin0 > 0n && forCoin1 > 0n && balancedLp <= 0n) {
       // The balanced deposit could not be priced: only continue single-sided into the heavy coin
       // when that deposit is a small share of the heavy coin's reserve.
-      const heavyReserve = poolState.balances[heavyIdx];
-      const heavyAmount = heavyIdx === 0 ? full0Out : full1Out;
+      const heavyReserve = poolState.balances[singleIdx];
+      const heavyAmount = singleIdx === 0 ? full0Out : full1Out;
       if (heavyReserve > 0n && (heavyAmount * 10_000n) / heavyReserve > UNQUOTED_DIRECT_MAX_RESERVE_SHARE_BPS) {
         throw new Error(
           `Could not quote a balanced zap-in for ${target.symbol}; a single-sided deposit of this size would move the pool. Try again shortly or use a smaller amount.`,
@@ -693,14 +746,22 @@ export async function fetchCurveLpZapInRoute(params: {
 
     // Prefer single-sided heavy-coin entry when it matches or beats balanced within 10 bps
     // (saves a full Enso swap leg's gas).
+    // A single-sided entry that would push the pool off the market price is refused while balanced costs at
+    // most the guard's sacrifice bound.
     const useSingleHeavy =
-      forCoin0 === 0n ||
-      forCoin1 === 0n ||
+      collapsed ||
       (heavyOnlyLp > 0n &&
-        balancedLp * 10_000n <= heavyOnlyLp * (10_000n + BALANCED_SPLIT_MIN_ADVANTAGE_BPS));
+        !selectYscvxCrvZapInMode({
+          amountIn: amountInBig,
+          directLp: heavyOnlyLp,
+          balancedLp,
+          balancedExtraGas: 0n,
+          gasCostPerUnitYscvxCrv: null,
+          directOvershootIncreaseBps: singleOvershootBps,
+        }).useBalanced);
 
     if (useSingleHeavy && heavyOnlyLp > 0n) {
-      const heavyCoin = target.coins[heavyIdx];
+      const heavyCoin = target.coins[singleIdx];
       expectedLp = heavyOnlyLp;
       const minMint = calculateMinDy(expectedLp, totalSlippageBps);
       const swapIdx = pushAction(actions, {
@@ -717,8 +778,8 @@ export async function fetchCurveLpZapInRoute(params: {
       const lpRef = appendCurveAddLiquidityCall({
         actions,
         target,
-        amount0: heavyIdx === 0 ? ref(swapIdx) : "0",
-        amount1: heavyIdx === 1 ? ref(swapIdx) : "0",
+        amount0: singleIdx === 0 ? ref(swapIdx) : "0",
+        amount1: singleIdx === 1 ? ref(swapIdx) : "0",
         minMint,
         receiver: params.fromAddress,
       });
@@ -985,6 +1046,21 @@ export async function fetchCurveLpZapOutRoute(params: {
       // Legacy remove_liquidity_one_coin delivers to ENSO_SHORTCUTS -> transfer to owner.
       appendTransferExecutorBalance(actions, heavyCoin, params.fromAddress);
     }
+  } else if (isNativeETH(params.outputToken) && heavyCoin.toLowerCase() === WETH_ADDRESS.toLowerCase()) {
+    // The pool's heavy coin is WETH and the user wants ETH: there is nothing to swap (a WETH -> WETH route
+    // cannot be built). The withdrawal lands on the executor as WETH; unwrap that balance to ETH.
+    const heldIdx = readExecutorBalance(actions, WETH_ADDRESS);
+    pushAction(actions, {
+      protocol: "wrapped-native",
+      action: "redeem",
+      args: {
+        tokenIn: WETH_ADDRESS.toLowerCase(),
+        tokenOut: ETH_ADDRESS,
+        amountIn: ref(heldIdx),
+        primaryAddress: WETH_ADDRESS.toLowerCase(),
+      },
+    });
+    finalProtocol = "Curve";
   } else {
     const standalone = await fetchDynamicInputEstimate({
       fromAddress: params.fromAddress,
