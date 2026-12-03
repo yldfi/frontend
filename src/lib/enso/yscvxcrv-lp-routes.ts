@@ -282,6 +282,25 @@ export function appendUnwrapTargetToLp(
 }
 
 /**
+ * Mirrors the on-chain scarce-side ratio cap in `appendBalancedAddLiquidity`
+ * so expected LP / minMint estimates match what `add_liquidity` actually receives.
+ */
+function capBalancedDepositAmounts(
+  poolState: YscvxCrvPoolState,
+  crvAmount: bigint,
+  ysAmount: bigint,
+): [bigint, bigint] {
+  const [bal0, bal1] = poolState.balances;
+  if (bal0 <= 0n || bal1 <= 0n) return [crvAmount, ysAmount];
+  if (heavierCoinIndex(poolState) === 1) {
+    const crvCap = (ysAmount * bal0) / bal1;
+    return [crvAmount < crvCap ? crvAmount : crvCap, ysAmount];
+  }
+  const ysCap = (crvAmount * bal1) / bal0;
+  return [crvAmount, ysAmount < ysCap ? ysAmount : ysCap];
+}
+
+/**
  * Appends on-chain scarce-side ratio cap + Curve add_liquidity + dust sweep.
  *
  * When the pool is yscvxCRV-heavy (current ~96.2% yscvxCRV / ~3.8% CRV), CRV is
@@ -428,7 +447,12 @@ export async function fetchYscvxCrvLpZapInRoute(params: {
     // Even when yscvxCRV is the heavy coin (~91.4%), large deposits relative to
     // pool TVL still suffer heavy Curve AMM imbalance fees unless balanced.
     const directLp = calcExpectedLpMint(poolState, 0n, amountInBig);
-    const probeCvx = (amountInBig * poolState.yscvxCrvAssetsPerShare) / SCALE;
+    const [bal0, bal1] = poolState.balances;
+    // Probe at roughly the CRV leg size (not 100% of amountIn) so Curve slippage
+    // on an oversized probe does not bias the initial split toward excess CRV.
+    const roughCrvShare = bal0 + bal1 > 0n ? (amountInBig * bal0) / (bal0 + bal1) : amountInBig;
+    const probeYs = roughCrvShare > 0n ? roughCrvShare : amountInBig;
+    const probeCvx = (probeYs * poolState.yscvxCrvAssetsPerShare) / SCALE;
     const probeCrvOut = await quoteCurveCvxCrvToCrv(probeCvx);
 
     let useBalanced = false;
@@ -439,21 +463,52 @@ export async function fetchYscvxCrvLpZapInRoute(params: {
     let balUseMaverick = false;
     let balancedLp = 0n;
 
+    const quoteYscvxCrvToCrvLeg = async (forCrv: bigint) => {
+      const redeemCvxEst = (forCrv * poolState.yscvxCrvAssetsPerShare) / SCALE;
+      const [[mavQuote], curveCrvOut] = await Promise.all([
+        quoteMaverickCrvToYscvxCrvBatch([forCrv], true),
+        quoteCurveCvxCrvToCrv(redeemCvxEst),
+      ]);
+      const useMaverick = mavQuote.out > curveCrvOut && mavQuote.out > 0n;
+      const crvOut = useMaverick ? mavQuote.out : curveCrvOut;
+      return { redeemCvxEst, useMaverick, crvOut };
+    };
+
     if (probeCrvOut > 0n) {
-      const ysPerCrvScaled = (amountInBig * SCALE) / probeCrvOut;
+      const ysPerCrvScaled = (probeYs * SCALE) / probeCrvOut;
       const split = calcBalancedSplit(amountInBig, poolState.balances, ysPerCrvScaled);
       if (split.forCrv > 0n) {
         balForCrv = split.forCrv;
         balForYscvxCrv = split.forYscvxCrv;
-        balRedeemCvxEst = (balForCrv * poolState.yscvxCrvAssetsPerShare) / SCALE;
-        const [[mavQuote], curveCrvOut] = await Promise.all([
-          quoteMaverickCrvToYscvxCrvBatch([balForCrv], true),
-          quoteCurveCvxCrvToCrv(balRedeemCvxEst),
-        ]);
-        balUseMaverick = mavQuote.out > curveCrvOut && mavQuote.out > 0n;
-        balCrvOut = balUseMaverick ? mavQuote.out : curveCrvOut;
+        const firstLeg = await quoteYscvxCrvToCrvLeg(balForCrv);
+        balRedeemCvxEst = firstLeg.redeemCvxEst;
+        balUseMaverick = firstLeg.useMaverick;
+        balCrvOut = firstLeg.crvOut;
+
+        // Refine once using the actual leg's marginal rate if CRV output differs
+        // from the pool's exact bal0/bal1 target by >5 bps (eliminates excess CRV sweep).
+        if (balCrvOut > 0n && bal1 > 0n) {
+          const targetCrv = (balForYscvxCrv * bal0) / bal1;
+          const diff = balCrvOut > targetCrv ? balCrvOut - targetCrv : targetCrv - balCrvOut;
+          if (targetCrv > 0n && diff * 2_000n > targetCrv) {
+            const refinedRate = (balForCrv * SCALE) / balCrvOut;
+            const refined = calcBalancedSplit(amountInBig, poolState.balances, refinedRate);
+            if (refined.forCrv > 0n && refined.forCrv !== balForCrv) {
+              const refinedLeg = await quoteYscvxCrvToCrvLeg(refined.forCrv);
+              if (refinedLeg.crvOut > 0n) {
+                balForCrv = refined.forCrv;
+                balForYscvxCrv = refined.forYscvxCrv;
+                balRedeemCvxEst = refinedLeg.redeemCvxEst;
+                balUseMaverick = refinedLeg.useMaverick;
+                balCrvOut = refinedLeg.crvOut;
+              }
+            }
+          }
+        }
+
         if (balCrvOut > 0n) {
-          balancedLp = calcExpectedLpMint(poolState, balCrvOut, balForYscvxCrv);
+          const [effCrv, effYs] = capBalancedDepositAmounts(poolState, balCrvOut, balForYscvxCrv);
+          balancedLp = calcExpectedLpMint(poolState, effCrv, effYs);
           // Require >10 bps LP improvement to outweigh the extra conversion leg gas.
           useBalanced = balancedLp * 10_000n > directLp * 10_010n;
         }
@@ -587,7 +642,10 @@ export async function fetchYscvxCrvLpZapInRoute(params: {
   } else if (isCvxCrvInput) {
     const fullYs = (amountInBig * SCALE) / poolState.yscvxCrvAssetsPerShare;
     const directLp = calcExpectedLpMint(poolState, 0n, fullYs);
-    const crvFullOut = await quoteCurveCvxCrvToCrv(amountInBig);
+    const [bal0, bal1] = poolState.balances;
+    const roughCrvShare = bal0 + bal1 > 0n ? (amountInBig * bal0) / (bal0 + bal1) : amountInBig;
+    const probeCvx = roughCrvShare > 0n ? roughCrvShare : amountInBig;
+    const probeCrvOut = await quoteCurveCvxCrvToCrv(probeCvx);
 
     let useBalanced = false;
     let balForCrv = 0n;
@@ -595,16 +653,38 @@ export async function fetchYscvxCrvLpZapInRoute(params: {
     let balCrvOut = 0n;
     let balancedLp = 0n;
 
-    if (crvFullOut > 0n) {
-      const ysPerCrvScaled = (fullYs * SCALE) / crvFullOut;
+    if (probeCrvOut > 0n) {
+      const probeYs = (probeCvx * SCALE) / poolState.yscvxCrvAssetsPerShare;
+      const ysPerCrvScaled = (probeYs * SCALE) / probeCrvOut;
       const split = calcBalancedSplit(amountInBig, poolState.balances, ysPerCrvScaled);
       if (split.forCrv > 0n) {
         balForCrv = split.forCrv;
         balForYscvxCrv = split.forYscvxCrv;
         balCrvOut = await quoteCurveCvxCrvToCrv(balForCrv);
-        const ysOut = (balForYscvxCrv * SCALE) / poolState.yscvxCrvAssetsPerShare;
+        let ysOut = (balForYscvxCrv * SCALE) / poolState.yscvxCrvAssetsPerShare;
+
+        if (balCrvOut > 0n && bal1 > 0n) {
+          const targetCrv = (ysOut * bal0) / bal1;
+          const diff = balCrvOut > targetCrv ? balCrvOut - targetCrv : targetCrv - balCrvOut;
+          if (targetCrv > 0n && diff * 2_000n > targetCrv) {
+            const legYs = (balForCrv * SCALE) / poolState.yscvxCrvAssetsPerShare;
+            const refinedRate = (legYs * SCALE) / balCrvOut;
+            const refined = calcBalancedSplit(amountInBig, poolState.balances, refinedRate);
+            if (refined.forCrv > 0n && refined.forCrv !== balForCrv) {
+              const refinedCrvOut = await quoteCurveCvxCrvToCrv(refined.forCrv);
+              if (refinedCrvOut > 0n) {
+                balForCrv = refined.forCrv;
+                balForYscvxCrv = refined.forYscvxCrv;
+                balCrvOut = refinedCrvOut;
+                ysOut = (balForYscvxCrv * SCALE) / poolState.yscvxCrvAssetsPerShare;
+              }
+            }
+          }
+        }
+
         if (balCrvOut > 0n) {
-          balancedLp = calcExpectedLpMint(poolState, balCrvOut, ysOut);
+          const [effCrv, effYs] = capBalancedDepositAmounts(poolState, balCrvOut, ysOut);
+          balancedLp = calcExpectedLpMint(poolState, effCrv, effYs);
           useBalanced = balancedLp * 10_000n > directLp * 10_010n;
         }
       }
@@ -817,7 +897,11 @@ export async function fetchYscvxCrvLpZapInRoute(params: {
       }
 
       const totalYsExpected = split.maverickExpectedOut + ensoExpectedYs;
-      expectedLp = calcExpectedLpMint(poolState, crvKeep, totalYsExpected);
+      const [effCrv, effYs] =
+        crvKeep > 0n
+          ? capBalancedDepositAmounts(poolState, crvKeep, totalYsExpected)
+          : [0n, totalYsExpected];
+      expectedLp = calcExpectedLpMint(poolState, effCrv, effYs);
       const minMint = calculateMinDy(expectedLp, totalSlippageBps);
 
       // Leg 1: Maverick V2 direct CRV -> yscvxCRV (when selected)
@@ -961,7 +1045,11 @@ export async function fetchYscvxCrvLpZapInRoute(params: {
         : Promise.resolve(0n),
     ]);
     const ysLegOut = (cvxLegOut * SCALE) / poolState.yscvxCrvAssetsPerShare;
-    expectedLp = calcExpectedLpMint(poolState, crvLegOut, ysLegOut);
+    const [effCrv, effYs] =
+      forCrv > 0n && forYscvxCrv > 0n
+        ? capBalancedDepositAmounts(poolState, crvLegOut, ysLegOut)
+        : [crvLegOut, ysLegOut];
+    expectedLp = calcExpectedLpMint(poolState, effCrv, effYs);
     const minMint = calculateMinDy(expectedLp, totalSlippageBps);
 
     if (forCrv > 0n) {

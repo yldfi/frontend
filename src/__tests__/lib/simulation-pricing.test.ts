@@ -66,6 +66,36 @@ describe("simulation pricing", () => {
     await vi.advanceTimersByTimeAsync(1801);
     expect((await result)[0].dollarValue).toBe("6");
   });
+
+  it("prefers resolveOverridePrice (e.g. live Curve LP NAV) over stale Enso or ERC-4626 lookup and deduplicates calls", async () => {
+    const d = {
+      ...deps(),
+      resolveOverridePrice: vi.fn(async (address: string) =>
+        address === "0xsdvault" ? 0.086 : undefined,
+      ),
+    };
+    d.fetchPrice.mockResolvedValue(0.085);
+    const result = await enrichSimulationPrices([
+      row("0xSdVault", "100", "1000000000000000000000"),
+      row("0xsdvault", "100", "500000000000000000000"),
+      row("0xother", undefined, "2000000000000000000"),
+    ], d);
+    expect(Number(result[0].dollarValue)).toBeCloseTo(86, 6);
+    expect(Number(result[1].dollarValue)).toBeCloseTo(43, 6);
+    expect(Number(result[2].dollarValue)).toBeCloseTo(0.17, 6);
+    expect(d.resolveOverridePrice).toHaveBeenCalledTimes(2); // deduplicated for 0xsdvault + 1 for 0xother
+    expect(d.lookupVault).toHaveBeenCalledTimes(1); // skipped for overridden 0xsdvault
+  });
+
+  it("falls back cleanly to vault/direct pricing when resolveOverridePrice fails", async () => {
+    const d = {
+      ...deps(),
+      resolveOverridePrice: vi.fn(async () => { throw new Error("rpc down"); }),
+    };
+    d.fetchPrice.mockResolvedValue(4);
+    const result = await enrichSimulationPrices([row("0xsdvault", "50")], d);
+    expect(result[0].dollarValue).toBe("8");
+  });
 });
 
 describe("fillMissingSimulationUsd", () => {

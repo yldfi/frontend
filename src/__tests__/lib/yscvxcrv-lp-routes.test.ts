@@ -569,4 +569,71 @@ describe("yscvxCRV/CRV LP Option B bundle builders", () => {
       ),
     ).toBe(true);
   });
+
+  it("refines large yscvxCRV balanced split under nonlinear Curve slippage so CRV matches exact pool ratio", async () => {
+    // Realistic nonlinear Curve cvxCRV -> CRV quote: larger trades suffer steeper slippage
+    // (~1.5% worse at 190k cvxCRV than at ~16.5k cvxCRV).
+    mocks.quoteCurveCvxCrvToCrv.mockImplementation(async (amt: bigint) => {
+      const baseRate = 418_200000000000000n; // 0.4182 CRV / cvxCRV at small size
+      const impactBps = (amt * 150n) / (190_000n * SCALE); // up to ~150 bps at 190k cvxCRV
+      const effRate = (baseRate * (10_000n - impactBps)) / 10_000n;
+      return (amt * effRate) / SCALE;
+    });
+
+    const amountIn = 165_151n * SCALE;
+    const res = await fetchYscvxCrvLpZapInRoute({
+      fromAddress: USER,
+      inputToken: YSCVXCRV_LP.YSCVXCRV,
+      outputToken: YSCVXCRV_LP.STAKEDAO_VAULT,
+      amountIn: amountIn.toString(),
+      slippage: "100",
+    });
+
+    const { actions } = mocks.fetchBundle.mock.calls[0][0] as { actions: EnsoBundleAction[] };
+    const redeemAction = actions.find((a) => a.protocol === "erc4626" && a.action === "redeem")!;
+    const forCrv = BigInt(String(redeemAction.args.amountIn));
+    const forYs = amountIn - forCrv;
+
+    // Actual CRV produced by the swap leg must match pool's bal0/bal1 ratio within 5 bps
+    // (eliminating the ~123 CRV / $21 excess sweep caused by 100%-size probing).
+    const redeemCvx = (forCrv * REAL_POOL_STATE.yscvxCrvAssetsPerShare) / SCALE;
+    const actualCrvOut = await mocks.quoteCurveCvxCrvToCrv(redeemCvx);
+    const targetCrv = (forYs * REAL_POOL_STATE.balances[0]) / REAL_POOL_STATE.balances[1];
+    const diff = actualCrvOut > targetCrv ? actualCrvOut - targetCrv : targetCrv - actualCrvOut;
+    expect(diff * 2_000n).toBeLessThanOrEqual(targetCrv);
+
+    // Output LP must reflect the capped deposit amounts accurately.
+    const outLp = BigInt(res.amountsOut[YSCVXCRV_LP.STAKEDAO_VAULT.toLowerCase()]);
+    expect(outLp).toBeGreaterThan(155_000n * SCALE);
+  });
+
+  it("refines large cvxCRV balanced split under nonlinear Curve slippage so CRV matches exact pool ratio", async () => {
+    mocks.quoteCurveCvxCrvToCrv.mockImplementation(async (amt: bigint) => {
+      const baseRate = 418_200000000000000n;
+      const impactBps = (amt * 150n) / (190_000n * SCALE);
+      const effRate = (baseRate * (10_000n - impactBps)) / 10_000n;
+      return (amt * effRate) / SCALE;
+    });
+
+    const amountIn = 190_000n * SCALE;
+    await fetchYscvxCrvLpZapInRoute({
+      fromAddress: USER,
+      inputToken: TOKENS.CVXCRV,
+      outputToken: YSCVXCRV_LP.STAKEDAO_VAULT,
+      amountIn: amountIn.toString(),
+      slippage: "100",
+    });
+
+    const { actions } = mocks.fetchBundle.mock.calls[0][0] as { actions: EnsoBundleAction[] };
+    const exchangeAction = actions.find(
+      (a) => a.args.address === YSCVXCRV_LP.CURVE_CVXCRV_POOL && a.args.method === "exchange",
+    )!;
+    const forCrv = BigInt(String((exchangeAction.args.args as unknown[])[2]));
+    const forYsCvx = amountIn - forCrv;
+    const ysOut = (forYsCvx * SCALE) / REAL_POOL_STATE.yscvxCrvAssetsPerShare;
+    const actualCrvOut = await mocks.quoteCurveCvxCrvToCrv(forCrv);
+    const targetCrv = (ysOut * REAL_POOL_STATE.balances[0]) / REAL_POOL_STATE.balances[1];
+    const diff = actualCrvOut > targetCrv ? actualCrvOut - targetCrv : targetCrv - actualCrvOut;
+    expect(diff * 2_000n).toBeLessThanOrEqual(targetCrv);
+  });
 });

@@ -19,6 +19,8 @@ export interface PricedSimulationAsset {
 
 interface PricingDependencies {
   fetchPrice: (address: string) => Promise<number | undefined>;
+  /** Optional authoritative per-token USD price override (e.g. live Curve LP NAV). */
+  resolveOverridePrice?: (address: string) => Promise<number | undefined>;
   knownVault?: (address: string) => SimulationVaultPriceInfo | null;
   lookupVault: (address: string) => Promise<SimulationVaultPriceInfo | null>;
   convertToAssets: (address: string, rawAmount: string) => Promise<bigint>;
@@ -37,6 +39,7 @@ export async function enrichSimulationPrices<T extends PricedSimulationAsset>(
 ): Promise<T[]> {
   const deadline = Date.now() + dependencies.timeoutMs;
   const prices = new Map<string, Promise<number | undefined>>();
+  const overridePrices = new Map<string, Promise<number | undefined>>();
   const vaults = new Map<string, Promise<SimulationVaultPriceInfo | null | undefined>>();
   const conversions = new Map<string, Promise<bigint | undefined>>();
 
@@ -57,6 +60,19 @@ export async function enrichSimulationPrices<T extends PricedSimulationAsset>(
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  function overridePrice(address: string) {
+    if (!dependencies.resolveOverridePrice) return Promise.resolve(undefined);
+    const key = address.toLowerCase();
+    if (!overridePrices.has(key)) {
+      overridePrices.set(
+        key,
+        bounded("override_price", key, () => dependencies.resolveOverridePrice!(key))
+          .then(validSimulationUsd),
+      );
+    }
+    return overridePrices.get(key)!;
   }
 
   function price(address: string) {
@@ -89,6 +105,13 @@ export async function enrichSimulationPrices<T extends PricedSimulationAsset>(
   }
 
   return Promise.all(changes.map(async (change) => {
+    const override = await overridePrice(change.address);
+    if (override !== undefined) {
+      const overrideValue = validSimulationUsd(Number(change.rawAmount) / 10 ** change.decimals * override);
+      if (overrideValue !== undefined) {
+        return { ...change, dollarValue: overrideValue.toString() };
+      }
+    }
     // Avoid asking Enso for known vault shares unless their NAV cannot be priced.
     let directPrice: number | undefined;
     let vaultValue: number | undefined;

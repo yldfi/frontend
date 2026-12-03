@@ -2,13 +2,23 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 import type { SimulationAssetChange } from "@/types/enso";
+import { TOKENS, YSCVXCRV_LP } from "@/config/vaults";
+import { computeYscvxCrvLpUsdPrice } from "@/lib/enso/yscvxcrv-lp-pool";
 import fixture from "@/__tests__/fixtures/simulation-pricing-yscvx-pxcvx.json";
 
 type Result = { success: boolean; assetChanges: SimulationAssetChange[] };
 
-const mocks = vi.hoisted(() => ({ prices: vi.fn(), readContract: vi.fn() }));
+const mocks = vi.hoisted(() => ({
+  prices: vi.fn(),
+  readContract: vi.fn(),
+  readYscvxCrvPoolState: vi.fn(),
+  readTargetLpPricePerShare: vi.fn(),
+}));
 vi.mock("@/lib/enso", () => ({
   fetchTokenPricesDirect: mocks.prices,
+  computeYscvxCrvLpUsdPrice,
+  readYscvxCrvPoolState: mocks.readYscvxCrvPoolState,
+  readTargetLpPricePerShare: mocks.readTargetLpPricePerShare,
   ENSO_ROUTER_V2: "0xf75584ef6673ad213a685a1b58cc0330b8ea22cf",
   MORPHO_BUNDLER3_ADDRESS: "0x6566194141eefa99af43bb5aa71460ca2dc90245",
 }));
@@ -88,4 +98,92 @@ describe("actual simulation route with captured Tenderly/Enso pricing", () => {
     expect(Number(result.assetChanges[1].dollarValue)).toBeGreaterThan(0);
   });
 
+  it("prices sd-yscvxCRVLP-vault via live on-chain Curve LP NAV using the same CRV/cvxCRV Enso batch", async () => {
+    const poolState = {
+      balances: [5265_858446860287548863n, 115368_998127219834536395n] as [bigint, bigint],
+      rates: [1_000000000000000000n, 1_153856702584129160n] as [bigint, bigint],
+      A: 50n,
+      ampPrecise: 5000n,
+      fee: 15_000_000n,
+      offpegFeeMultiplier: 20_000_000_000n,
+      adminFee: 5_000_000_000n,
+      totalSupply: 122183_863943675824143193n,
+      yscvxCrvAssetsPerShare: 1_153856856321063739n,
+    };
+    mocks.readYscvxCrvPoolState.mockResolvedValue(poolState);
+    mocks.readTargetLpPricePerShare.mockResolvedValue(1_000000000000000000n);
+    const crvPrice = 0.171;
+    const cvxCrvPrice = 0.07216;
+    mocks.prices.mockImplementation(async (addresses: string[]) => {
+      const map: Record<string, number> = {
+        [YSCVXCRV_LP.CRV.toLowerCase()]: crvPrice,
+        [TOKENS.CVXCRV.toLowerCase()]: cvxCrvPrice,
+        // Stale LP feed that should be overridden by on-chain NAV
+        [YSCVXCRV_LP.POOL.toLowerCase()]: 0.0851,
+      };
+      return addresses
+        .filter((a) => a.toLowerCase() in map)
+        .map((a) => ({ address: a.toLowerCase(), price: map[a.toLowerCase()] }));
+    });
+    mocks.readContract.mockImplementation(async ({ functionName, args }) => {
+      if (functionName === "convertToAssets") {
+        // yscvxCRV convertToAssets
+        return (BigInt(args[0]) * poolState.yscvxCrvAssetsPerShare) / 10n ** 18n;
+      }
+      throw new Error("not ERC4626");
+    });
+
+    const sdTenderly = {
+      simulation: { id: "sd-nav-sim", status: true, gas_used: 950000 },
+      transaction: {
+        status: true,
+        gas_used: 950000,
+        transaction_info: {
+          asset_changes: [
+            {
+              type: "Transfer",
+              from: fixture.wallet,
+              to: "0xf75584ef6673ad213a685a1b58cc0330b8ea22cf",
+              raw_amount: (100_000n * 10n ** 18n).toString(),
+              dollar_value: "0",
+              token_info: {
+                contract_address: YSCVXCRV_LP.YSCVXCRV,
+                symbol: "yscvxCRV",
+                decimals: 18,
+              },
+            },
+            {
+              type: "Transfer",
+              from: "0x0000000000000000000000000000000000000000",
+              to: fixture.wallet,
+              raw_amount: (96_750n * 10n ** 18n).toString(),
+              dollar_value: "0",
+              token_info: {
+                contract_address: YSCVXCRV_LP.STAKEDAO_VAULT,
+                symbol: "sd-yscvxCRVLP-vault",
+                decimals: 18,
+              },
+            },
+          ],
+        },
+      },
+    };
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json(sdTenderly)));
+
+    const result = await (await simulate()).json() as Result;
+    expect(result.success).toBe(true);
+    expect(result.assetChanges).toHaveLength(2);
+    const expectedNavPerShare = computeYscvxCrvLpUsdPrice({
+      state: poolState,
+      crvUsd: crvPrice,
+      cvxCrvUsd: cvxCrvPrice,
+      targetPps: 10n ** 18n,
+    });
+    expect(Number(result.assetChanges[1].dollarValue)).toBeCloseTo(96_750 * expectedNavPerShare, 4);
+    // Single Enso batch request (includes CRV + cvxCRV, excludes sd-yscvxCRVLP-vault wrapper)
+    expect(mocks.prices).toHaveBeenCalledTimes(1);
+    expect(mocks.prices.mock.calls[0][0]).toContain(YSCVXCRV_LP.CRV.toLowerCase());
+    expect(mocks.prices.mock.calls[0][0]).toContain(TOKENS.CVXCRV.toLowerCase());
+    expect(mocks.prices.mock.calls[0][0]).not.toContain(YSCVXCRV_LP.STAKEDAO_VAULT.toLowerCase());
+  });
 });
