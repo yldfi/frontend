@@ -73,6 +73,12 @@ const YEARN_V2_WITHDRAW_ABI =
 
 /** Minimum relative LP advantage (bps) required to add a swap leg over single-sided deposit. */
 const BALANCED_SPLIT_MIN_ADVANTAGE_BPS = 10n;
+/**
+ * If the swap leg of a balanced zap-in cannot be quoted, a single-sided deposit is only built
+ * when the input is at most this share (bps) of the pool's reserve of that coin, whichever coin
+ * it is.
+ */
+const UNQUOTED_DIRECT_MAX_RESERVE_SHARE_BPS = 500n;
 
 function ref(index: number): { useOutputOfCallAt: number } {
   return { useOutputOfCallAt: index };
@@ -498,13 +504,18 @@ export async function fetchCurveLpZapInRoute(params: {
     const directAmounts: [bigint, bigint] =
       inputCoinIdx === 0 ? [amountInBig, 0n] : [0n, amountInBig];
 
+    let swapQuoteFailed = false;
     const [directLp, fullOtherOutStr] = await Promise.all([
       quoteCurveAddLiquidity(target.pool, variant, directAmounts),
       estimateRouteOutput(params.fromAddress, inputCoin, otherCoin, params.amountIn, slippage).catch(
-        () => "0",
+        () => {
+          swapQuoteFailed = true;
+          return "0";
+        },
       ),
     ]);
     const fullOtherOut = BigInt(fullOtherOutStr);
+    if (fullOtherOut <= 0n) swapQuoteFailed = true;
 
     let useBalanced = false;
     let keepAmt = amountInBig;
@@ -527,6 +538,7 @@ export async function fetchCurveLpZapInRoute(params: {
         const balAmounts: [bigint, bigint] =
           inputCoinIdx === 0 ? [keepAmt, legOtherOut] : [legOtherOut, keepAmt];
         balancedLp = await quoteCurveAddLiquidity(target.pool, variant, balAmounts);
+        if (balancedLp <= 0n) swapQuoteFailed = true;
         if (
           balancedLp > 0n &&
           (directLp <= 0n ||
@@ -540,6 +552,19 @@ export async function fetchCurveLpZapInRoute(params: {
     if (!useBalanced) {
       if (directLp <= 0n) {
         throw new Error(`Failed to quote Curve add_liquidity for ${target.symbol}`);
+      }
+      // A failed swap quote must not silently turn a large deposit into the worse single-sided route.
+      // Either side can be refused: a pool's reserves are not its fair price (a deposit into the
+      // scarce coin of an off-balance pool pushes its price off market and is backrun).
+      const inputReserve = poolState.balances[inputCoinIdx];
+      if (
+        swapQuoteFailed &&
+        inputReserve > 0n &&
+        (amountInBig * 10_000n) / inputReserve > UNQUOTED_DIRECT_MAX_RESERVE_SHARE_BPS
+      ) {
+        throw new Error(
+          `Could not quote a balanced zap-in for ${target.symbol}; a single-sided deposit of this size would move the pool. Try again shortly or use a smaller amount.`,
+        );
       }
       expectedLp = directLp;
       const minMint = calculateMinDy(expectedLp, totalSlippageBps);
@@ -654,6 +679,17 @@ export async function fetchCurveLpZapInRoute(params: {
       quoteCurveAddLiquidity(target.pool, variant, heavySingleAmounts),
     ]);
     const balancedLp = await quoteCurveAddLiquidity(target.pool, variant, [leg0Out, leg1Out]);
+    if (forCoin0 > 0n && forCoin1 > 0n && balancedLp <= 0n) {
+      // The balanced deposit could not be priced: only continue single-sided into the heavy coin
+      // when that deposit is a small share of the heavy coin's reserve.
+      const heavyReserve = poolState.balances[heavyIdx];
+      const heavyAmount = heavyIdx === 0 ? full0Out : full1Out;
+      if (heavyReserve > 0n && (heavyAmount * 10_000n) / heavyReserve > UNQUOTED_DIRECT_MAX_RESERVE_SHARE_BPS) {
+        throw new Error(
+          `Could not quote a balanced zap-in for ${target.symbol}; a single-sided deposit of this size would move the pool. Try again shortly or use a smaller amount.`,
+        );
+      }
+    }
 
     // Prefer single-sided heavy-coin entry when it matches or beats balanced within 10 bps
     // (saves a full Enso swap leg's gas).

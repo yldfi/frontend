@@ -30,9 +30,15 @@ import {
 import { ENSO_SHORTCUTS, ETH_ADDRESS, isNativeETH } from "./constants";
 import { getTokenSymbol } from "./tokens";
 import {
+  BALANCED_CVXCRV_EXTRA_GAS,
+  BALANCED_MAVERICK_EXTRA_GAS,
+  BALANCED_REDEEM_CURVE_EXTRA_GAS,
   calcBalancedSplit,
   calcExpectedLpMint,
   calcExpectedWithdrawOneCoin,
+  DIRECT_DEPOSIT_MAX_UNPRICED_MOVE_BPS,
+  directDepositBidMoveBps,
+  directDepositOvershootIncreaseBps,
   heavierCoinIndex,
   lpToTargetShares,
   MAVERICK_SPLIT_CANDIDATES,
@@ -44,6 +50,8 @@ import {
   readYscvxCrvPoolState,
   SCALE,
   selectCrvToYscvxCrvSplit,
+  selectYscvxCrvExitVenue,
+  selectYscvxCrvZapInMode,
   targetSharesToLp,
   type YscvxCrvPoolState,
 } from "./yscvxcrv-lp-pool";
@@ -301,6 +309,25 @@ function capBalancedDepositAmounts(
 }
 
 /**
+ * A quote read failing must not silently turn a large deposit into the worse
+ * single-sided route. When the balanced route could not be priced, refuse a
+ * single-sided yscvxCRV deposit that alone would move the pool's own yscvxCRV bid
+ * by more than DIRECT_DEPOSIT_MAX_UNPRICED_MOVE_BPS.
+ */
+function assertDirectDepositAcceptableWithoutBalancedQuote(
+  poolState: YscvxCrvPoolState,
+  yscvxCrvAmount: bigint,
+): void {
+  const moveBps = directDepositBidMoveBps(poolState, yscvxCrvAmount);
+  if (moveBps > DIRECT_DEPOSIT_MAX_UNPRICED_MOVE_BPS) {
+    throw new Error(
+      "Could not quote a balanced yscvxCRV/CRV zap-in; a single-sided deposit of this size would move the pool price by " +
+        `${Number(moveBps) / 100}%. Try again shortly or use a smaller amount.`,
+    );
+  }
+}
+
+/**
  * Appends on-chain scarce-side ratio cap + Curve add_liquidity + dust sweep.
  *
  * When the pool is yscvxCRV-heavy (current ~96.2% yscvxCRV / ~3.8% CRV), CRV is
@@ -461,29 +488,63 @@ export async function fetchYscvxCrvLpZapInRoute(params: {
     let balCrvOut = 0n;
     let balRedeemCvxEst = 0n;
     let balUseMaverick = false;
+    let balExtraGas = BALANCED_REDEEM_CURVE_EXTRA_GAS;
     let balancedLp = 0n;
+    // yscvxCRV wei per gas unit; null keeps the gas-blind fallbacks.
+    let gasCostPerUnitYscvxCrv: bigint | null = null;
+    // How much a single-sided deposit would push the pool bid below the market exit price.
+    let directOvershootBps: bigint | null = null;
+    // A balanced route was wanted (the pool is skewed) but its legs could not be quoted.
+    let balancedUnquotable = probeCrvOut <= 0n;
 
-    const quoteYscvxCrvToCrvLeg = async (forCrv: bigint) => {
+    // Venue choice for the yscvxCRV -> CRV leg: Maverick direct vs redeem + Curve cvxCRV/CRV.
+    // With live gas pricing the venues are compared by LP minted net of their gas;
+    // otherwise by gross CRV out.
+    const quoteYscvxCrvToCrvLeg = async (forCrv: bigint, forYs: bigint) => {
       const redeemCvxEst = (forCrv * poolState.yscvxCrvAssetsPerShare) / SCALE;
       const [[mavQuote], curveCrvOut] = await Promise.all([
         quoteMaverickCrvToYscvxCrvBatch([forCrv], true),
         quoteCurveCvxCrvToCrv(redeemCvxEst),
       ]);
-      const useMaverick = mavQuote.out > curveCrvOut && mavQuote.out > 0n;
-      const crvOut = useMaverick ? mavQuote.out : curveCrvOut;
-      return { redeemCvxEst, useMaverick, crvOut };
+      const options = [
+        { useMaverick: false, crvOut: curveCrvOut, extraGas: BALANCED_REDEEM_CURVE_EXTRA_GAS },
+        { useMaverick: true, crvOut: mavQuote.out, extraGas: BALANCED_MAVERICK_EXTRA_GAS },
+      ].filter((o) => o.crvOut > 0n);
+      let best = { useMaverick: false, crvOut: 0n, extraGas: BALANCED_REDEEM_CURVE_EXTRA_GAS };
+      let bestScore: bigint | null = null;
+      for (const o of options) {
+        let score = o.crvOut;
+        if (gasCostPerUnitYscvxCrv !== null && gasCostPerUnitYscvxCrv > 0n) {
+          const [effCrv, effYs] = capBalancedDepositAmounts(poolState, o.crvOut, forYs);
+          score =
+            calcExpectedLpMint(poolState, effCrv, effYs) -
+            (o.extraGas * gasCostPerUnitYscvxCrv * directLp) / amountInBig;
+        }
+        if (bestScore === null || score > bestScore) {
+          bestScore = score;
+          best = o;
+        }
+      }
+      return { redeemCvxEst, ...best };
     };
 
     if (probeCrvOut > 0n) {
       const ysPerCrvScaled = (probeYs * SCALE) / probeCrvOut;
+      gasCostPerUnitYscvxCrv = await readGasCostPerUnitYscvxCrv(ysPerCrvScaled);
+      directOvershootBps = directDepositOvershootIncreaseBps(
+        poolState,
+        amountInBig,
+        (probeCrvOut * SCALE) / probeYs,
+      );
       const split = calcBalancedSplit(amountInBig, poolState.balances, ysPerCrvScaled);
       if (split.forCrv > 0n) {
         balForCrv = split.forCrv;
         balForYscvxCrv = split.forYscvxCrv;
-        const firstLeg = await quoteYscvxCrvToCrvLeg(balForCrv);
+        const firstLeg = await quoteYscvxCrvToCrvLeg(balForCrv, balForYscvxCrv);
         balRedeemCvxEst = firstLeg.redeemCvxEst;
         balUseMaverick = firstLeg.useMaverick;
         balCrvOut = firstLeg.crvOut;
+        balExtraGas = firstLeg.extraGas;
 
         // Refine once using the actual leg's marginal rate if CRV output differs
         // from the pool's exact bal0/bal1 target by >5 bps (eliminates excess CRV sweep).
@@ -494,28 +555,37 @@ export async function fetchYscvxCrvLpZapInRoute(params: {
             const refinedRate = (balForCrv * SCALE) / balCrvOut;
             const refined = calcBalancedSplit(amountInBig, poolState.balances, refinedRate);
             if (refined.forCrv > 0n && refined.forCrv !== balForCrv) {
-              const refinedLeg = await quoteYscvxCrvToCrvLeg(refined.forCrv);
+              const refinedLeg = await quoteYscvxCrvToCrvLeg(refined.forCrv, refined.forYscvxCrv);
               if (refinedLeg.crvOut > 0n) {
                 balForCrv = refined.forCrv;
                 balForYscvxCrv = refined.forYscvxCrv;
                 balRedeemCvxEst = refinedLeg.redeemCvxEst;
                 balUseMaverick = refinedLeg.useMaverick;
                 balCrvOut = refinedLeg.crvOut;
+                balExtraGas = refinedLeg.extraGas;
               }
             }
           }
         }
 
+        if (balCrvOut <= 0n) balancedUnquotable = true;
         if (balCrvOut > 0n) {
           const [effCrv, effYs] = capBalancedDepositAmounts(poolState, balCrvOut, balForYscvxCrv);
           balancedLp = calcExpectedLpMint(poolState, effCrv, effYs);
-          // Require >10 bps LP improvement to outweigh the extra conversion leg gas.
-          useBalanced = balancedLp * 10_000n > directLp * 10_010n;
+          useBalanced = selectYscvxCrvZapInMode({
+            amountIn: amountInBig,
+            directLp,
+            balancedLp,
+            balancedExtraGas: balExtraGas,
+            gasCostPerUnitYscvxCrv,
+            directOvershootIncreaseBps: directOvershootBps,
+          }).useBalanced;
         }
       }
     }
 
     if (!useBalanced) {
+      if (balancedUnquotable) assertDirectDepositAcceptableWithoutBalancedQuote(poolState, amountInBig);
       expectedLp = directLp;
       const minMint = calculateMinDy(expectedLp, totalSlippageBps);
       pushAction(actions, rawApproveCallAction(YSCVXCRV_LP.YSCVXCRV, YSCVXCRV_LP.POOL, params.amountIn));
@@ -652,10 +722,20 @@ export async function fetchYscvxCrvLpZapInRoute(params: {
     let balForYscvxCrv = amountInBig;
     let balCrvOut = 0n;
     let balancedLp = 0n;
+    let gasCostPerUnitYscvxCrv: bigint | null = null;
+    let directOvershootBps: bigint | null = null;
+    // A balanced route was wanted (the pool is skewed) but its legs could not be quoted.
+    let balancedUnquotable = probeCrvOut <= 0n;
 
     if (probeCrvOut > 0n) {
       const probeYs = (probeCvx * SCALE) / poolState.yscvxCrvAssetsPerShare;
       const ysPerCrvScaled = (probeYs * SCALE) / probeCrvOut;
+      gasCostPerUnitYscvxCrv = await readGasCostPerUnitYscvxCrv(ysPerCrvScaled);
+      directOvershootBps = directDepositOvershootIncreaseBps(
+        poolState,
+        fullYs,
+        (probeCrvOut * SCALE) / probeYs,
+      );
       const split = calcBalancedSplit(amountInBig, poolState.balances, ysPerCrvScaled);
       if (split.forCrv > 0n) {
         balForCrv = split.forCrv;
@@ -682,15 +762,24 @@ export async function fetchYscvxCrvLpZapInRoute(params: {
           }
         }
 
+        if (balCrvOut <= 0n) balancedUnquotable = true;
         if (balCrvOut > 0n) {
           const [effCrv, effYs] = capBalancedDepositAmounts(poolState, balCrvOut, ysOut);
           balancedLp = calcExpectedLpMint(poolState, effCrv, effYs);
-          useBalanced = balancedLp * 10_000n > directLp * 10_010n;
+          useBalanced = selectYscvxCrvZapInMode({
+            amountIn: fullYs,
+            directLp,
+            balancedLp,
+            balancedExtraGas: BALANCED_CVXCRV_EXTRA_GAS,
+            gasCostPerUnitYscvxCrv,
+            directOvershootIncreaseBps: directOvershootBps,
+          }).useBalanced;
         }
       }
     }
 
     if (!useBalanced) {
+      if (balancedUnquotable) assertDirectDepositAcceptableWithoutBalancedQuote(poolState, fullYs);
       expectedLp = directLp;
       const minMint = calculateMinDy(expectedLp, totalSlippageBps);
       const depIdx = pushAction(actions, {
@@ -1329,11 +1418,18 @@ export async function fetchYscvxCrvLpZapOutRoute(params: {
     // never trip Enso's bundle estimator).
     if (heavyIdx === 1 && outputIsCrv) {
       const expectedCvxCrv = (expectedCoinOut * poolState.yscvxCrvAssetsPerShare) / SCALE;
-      const [[mavQuote], curveCrvOut] = await Promise.all([
+      const [[mavQuote], curveCrvOut, crvPerGasUnit] = await Promise.all([
         quoteMaverickCrvToYscvxCrvBatch([expectedCoinOut], true),
         quoteCurveCvxCrvToCrv(expectedCvxCrv),
+        // Passing 1 CRV per CRV yields the CRV wei cost of one gas unit.
+        readGasCostPerUnitYscvxCrv(SCALE),
       ]);
-      const useMaverick = mavQuote.out > curveCrvOut && mavQuote.out > 0n;
+      const useMaverick =
+        selectYscvxCrvExitVenue({
+          maverickOut: mavQuote.out,
+          curveOut: curveCrvOut,
+          crvPerGasUnit,
+        }) === "maverick";
 
       if (useMaverick) {
         expectedFinalOut = mavQuote.out;

@@ -1880,6 +1880,14 @@ export async function fetchYldVaultToExternalVaultRoute(params: {
     });
   }
 
+  // The share estimate becomes the enforced minimum, so a failed read must stop the route
+  // instead of falling back to a 1:1 guess. Read it before the (billed) bundle compile.
+  const expectedShares = await estimateExternalVaultShares({
+    vaultAddress: params.targetVault,
+    vaultInterface: params.targetInterface,
+    underlyingAmount: totalExpectedTargetUnderlying,
+  });
+
   const bundleResult = await fetchBundle({
     fromAddress: params.fromAddress,
     actions,
@@ -1890,38 +1898,6 @@ export async function fetchYldVaultToExternalVaultRoute(params: {
 
   // ── Step 7: Populate amountsOut manually (skipQuote=true returns empty).
   // ──────────────────────────────────────────────────────────────────────
-  let expectedShares = totalExpectedTargetUnderlying.toString();
-  try {
-    if (params.targetInterface === "erc4626") {
-      const selector = "0xef8b30f7"; // previewDeposit(uint256)
-      const data = selector + totalExpectedTargetUnderlying.toString(16).padStart(64, "0");
-      const res = await rpcWithFallback<{ result?: string }>({
-        jsonrpc: "2.0", id: 1, method: "eth_call",
-        params: [{ to: params.targetVault, data }, "latest"],
-      });
-      if (res.result && res.result !== "0x") expectedShares = BigInt(res.result).toString();
-    } else if (params.targetInterface === "beefy") {
-      const res = await rpcWithFallback<{ result?: string }>({
-        jsonrpc: "2.0", id: 1, method: "eth_call",
-        params: [{ to: params.targetVault, data: "0x77c7b8fc" }, "latest"], // getPricePerFullShare
-      });
-      const pps = BigInt(res.result || "0");
-      if (pps > 0n) {
-        expectedShares = ((totalExpectedTargetUnderlying * BigInt(10 ** 18)) / pps).toString();
-      }
-    } else {
-      // ucrv: shares = amount × totalSupply / totalUnderlying
-      const [uRes, tsRes] = await Promise.all([
-        rpcWithFallback<{ result?: string }>({ jsonrpc: "2.0", id: 0, method: "eth_call", params: [{ to: params.targetVault, data: "0xc70920bc" }, "latest"] }),
-        rpcWithFallback<{ result?: string }>({ jsonrpc: "2.0", id: 1, method: "eth_call", params: [{ to: params.targetVault, data: "0x18160ddd" }, "latest"] }),
-      ]);
-      const totalUnderlying = BigInt(uRes.result || "0");
-      const totalSupply = BigInt(tsRes.result || "0");
-      if (totalUnderlying > 0n && totalSupply > 0n) {
-        expectedShares = ((totalExpectedTargetUnderlying * totalSupply) / totalUnderlying).toString();
-      }
-    }
-  } catch { /* keep estimate */ }
 
   bundleResult.amountsOut = {
     ...bundleResult.amountsOut,

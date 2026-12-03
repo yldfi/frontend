@@ -607,6 +607,199 @@ describe("yscvxCRV/CRV LP Option B bundle builders", () => {
     expect(outLp).toBeGreaterThan(155_000n * SCALE);
   });
 
+  async function zapInYscvxCrv(amount: bigint) {
+    await fetchYscvxCrvLpZapInRoute({
+      fromAddress: USER,
+      inputToken: YSCVXCRV_LP.YSCVXCRV,
+      outputToken: YSCVXCRV_LP.STAKEDAO_VAULT,
+      amountIn: amount.toString(),
+      slippage: "100",
+    });
+    const { actions } = mocks.fetchBundle.mock.calls[0][0] as { actions: EnsoBundleAction[] };
+    return actions;
+  }
+  const hasRedeem = (actions: EnsoBundleAction[]) =>
+    actions.some((a) => a.protocol === "erc4626" && a.action === "redeem");
+  const hasMaverickSwap = (actions: EnsoBundleAction[]) =>
+    actions.some((a) => a.args.address === YSCVXCRV_LP.MAVERICK_ROUTER && a.args.method === "exactInputSingle");
+
+  it("keeps a small yscvxCRV zap-in single-sided when it does not push the pool bid off the market price", async () => {
+    const actions = await zapInYscvxCrv(1_000n * SCALE);
+    expect(hasRedeem(actions)).toBe(false);
+    const addLiq = actions.find((a) => a.args.method === "add_liquidity")!;
+    expect((addLiq.args.args as unknown[])[0]).toEqual(["0", (1_000n * SCALE).toString()]);
+  });
+
+  it("forces the balanced route for a large yscvxCRV zap-in when gas makes the extra legs cost more than the LP gain, up to the bound", async () => {
+    // ~0.6% of the deposit in extra gas: the net-of-gas score alone would pick single-sided.
+    mocks.readGasCostPerUnitYscvxCrv.mockResolvedValue(100_000_000_000_000n);
+    expect(hasRedeem(await zapInYscvxCrv(10_000n * SCALE))).toBe(true);
+  });
+
+  it("does not force the balanced route when its extra gas exceeds the sacrifice bound", async () => {
+    // ~6% of the deposit in extra gas.
+    mocks.readGasCostPerUnitYscvxCrv.mockResolvedValue(1_000_000_000_000_000n);
+    const actions = await zapInYscvxCrv(10_000n * SCALE);
+    expect(hasRedeem(actions)).toBe(false);
+    expect(hasMaverickSwap(actions)).toBe(false);
+  });
+
+  it("picks the zap-in CRV-leg venue net of gas: Maverick wins despite a lower gross quote", async () => {
+    // Curve pays ~0.4825 CRV per yscvxCRV in this fixture; Maverick 0.4815 (0.2% lower) but ~400k gas cheaper.
+    mocks.quoteMaverickCrvToYscvxCrvBatch.mockImplementation(async (amts: bigint[]) =>
+      amts.map((a) => ({ out: (a * 481_500000000000000n) / SCALE, gasEstimate: 150_000n })),
+    );
+    mocks.readGasCostPerUnitYscvxCrv.mockResolvedValue(null);
+    const grossOnly = await zapInYscvxCrv(10_000n * SCALE);
+    expect(hasRedeem(grossOnly)).toBe(true);
+
+    mocks.fetchBundle.mockClear();
+    mocks.readGasCostPerUnitYscvxCrv.mockResolvedValue(10_000_000_000_000n);
+    const netOfGas = await zapInYscvxCrv(10_000n * SCALE);
+    expect(hasMaverickSwap(netOfGas)).toBe(true);
+    expect(hasRedeem(netOfGas)).toBe(false);
+  });
+
+  it("refuses a large zap-in when the CRV-leg quotes fail after a good probe", async () => {
+    mocks.quoteCurveCvxCrvToCrv.mockResolvedValueOnce(2_000n * SCALE).mockResolvedValue(0n);
+    await expect(zapInYscvxCrv(50_000n * SCALE)).rejects.toThrow(/Could not quote a balanced/);
+  });
+
+  it("refuses a large cvxCRV zap-in when the exchange quote fails after a good probe", async () => {
+    mocks.quoteCurveCvxCrvToCrv.mockResolvedValueOnce(2_000n * SCALE).mockResolvedValue(0n);
+    await expect(
+      fetchYscvxCrvLpZapInRoute({
+        fromAddress: USER,
+        inputToken: TOKENS.CVXCRV,
+        outputToken: YSCVXCRV_LP.STAKEDAO_VAULT,
+        amountIn: (60_000n * SCALE).toString(),
+        slippage: "100",
+      }),
+    ).rejects.toThrow(/Could not quote a balanced/);
+  });
+
+  it("goes single-sided on a moderately large zap-in when gas outweighs the LP gain and the pool stays near market", async () => {
+    mocks.readGasCostPerUnitYscvxCrv.mockResolvedValue(1_000_000_000_000_000n);
+    const actions = await zapInYscvxCrv(2_000n * SCALE);
+    expect(hasRedeem(actions)).toBe(false);
+    expect(hasMaverickSwap(actions)).toBe(false);
+  });
+
+  it("sells the yscvxCRV slice through Maverick when its quote beats redeem + Curve and gas is live", async () => {
+    mocks.readGasCostPerUnitYscvxCrv.mockResolvedValue(1_000_000_000_000n);
+    mocks.quoteMaverickCrvToYscvxCrvBatch.mockImplementation(async (amts: bigint[]) =>
+      amts.map((a) => ({ out: (a * 485_000000000000000n) / SCALE, gasEstimate: 150_000n })),
+    );
+    const actions = await zapInYscvxCrv(10_000n * SCALE);
+    expect(hasMaverickSwap(actions)).toBe(true);
+    expect(hasRedeem(actions)).toBe(false);
+  });
+
+  it("refuses a large single-sided yscvxCRV zap-in when the balanced route cannot be quoted", async () => {
+    mocks.quoteCurveCvxCrvToCrv.mockResolvedValue(0n);
+    await expect(zapInYscvxCrv(50_000n * SCALE)).rejects.toThrow(/Could not quote a balanced/);
+    expect(mocks.fetchBundle).not.toHaveBeenCalled();
+  });
+
+  it("still builds a small single-sided yscvxCRV zap-in when the balanced route cannot be quoted", async () => {
+    mocks.quoteCurveCvxCrvToCrv.mockResolvedValue(0n);
+    const actions = await zapInYscvxCrv(1_000n * SCALE);
+    expect(hasRedeem(actions)).toBe(false);
+    const addLiq = actions.find((a) => a.args.method === "add_liquidity")!;
+    expect((addLiq.args.args as unknown[])[0]).toEqual(["0", (1_000n * SCALE).toString()]);
+  });
+
+  it("refuses a large cvxCRV zap-in when the cvxCRV -> CRV leg cannot be quoted, but allows a small one", async () => {
+    mocks.quoteCurveCvxCrvToCrv.mockResolvedValue(0n);
+    await expect(
+      fetchYscvxCrvLpZapInRoute({
+        fromAddress: USER,
+        inputToken: TOKENS.CVXCRV,
+        outputToken: YSCVXCRV_LP.STAKEDAO_VAULT,
+        amountIn: (60_000n * SCALE).toString(),
+        slippage: "100",
+      }),
+    ).rejects.toThrow(/Could not quote a balanced/);
+
+    mocks.fetchBundle.mockClear();
+    await fetchYscvxCrvLpZapInRoute({
+      fromAddress: USER,
+      inputToken: TOKENS.CVXCRV,
+      outputToken: YSCVXCRV_LP.STAKEDAO_VAULT,
+      amountIn: (1_000n * SCALE).toString(),
+      slippage: "100",
+    });
+    const { actions } = mocks.fetchBundle.mock.calls[0][0] as { actions: EnsoBundleAction[] };
+    expect(actions.some((a) => a.args.method === "exchange")).toBe(false);
+  });
+
+  it("measures the cvxCRV guard in yscvxCRV units: 2,500 cvxCRV (about 2,170 yscvxCRV) stays single-sided", async () => {
+    // Guard overshoot is ~187 bps in yscvxCRV units but ~216 bps if the cvxCRV amount were used by mistake;
+    // gas makes the balanced route cost more than it gains, so only a wrongly tripped guard would force it.
+    mocks.readGasCostPerUnitYscvxCrv.mockResolvedValue(100_000_000_000_000n);
+    await fetchYscvxCrvLpZapInRoute({
+      fromAddress: USER,
+      inputToken: TOKENS.CVXCRV,
+      outputToken: YSCVXCRV_LP.STAKEDAO_VAULT,
+      amountIn: (2_500n * SCALE).toString(),
+      slippage: "100",
+    });
+    const { actions } = mocks.fetchBundle.mock.calls[0][0] as { actions: EnsoBundleAction[] };
+    expect(actions.some((x) => x.args.method === "exchange")).toBe(false);
+  });
+
+  it("keeps a small cvxCRV zap-in single-sided and forces balanced for a large one at ordinary gas", async () => {
+    mocks.readGasCostPerUnitYscvxCrv.mockResolvedValue(100_000_000_000_000n);
+    const run = async (amount: bigint) => {
+      mocks.fetchBundle.mockClear();
+      await fetchYscvxCrvLpZapInRoute({
+        fromAddress: USER,
+        inputToken: TOKENS.CVXCRV,
+        outputToken: YSCVXCRV_LP.STAKEDAO_VAULT,
+        amountIn: amount.toString(),
+        slippage: "100",
+      });
+      return (mocks.fetchBundle.mock.calls[0][0] as { actions: EnsoBundleAction[] }).actions;
+    };
+    const hasExchange = (a: EnsoBundleAction[]) => a.some((x) => x.args.method === "exchange");
+    expect(hasExchange(await run(2_000n * SCALE))).toBe(false);
+    expect(hasExchange(await run(12_000n * SCALE))).toBe(true);
+  });
+
+  it("exits to CRV through Maverick when Curve's higher gross output is smaller than its extra gas", async () => {
+    // Curve path pays ~0.4826 CRV per yscvxCRV in this fixture; Maverick quotes 0.2% less.
+    mocks.readGasCostPerUnitYscvxCrv.mockResolvedValue(10_000_000_000_000n);
+    mocks.quoteMaverickCrvToYscvxCrvBatch.mockImplementation(async (amts: bigint[]) =>
+      amts.map((a) => ({ out: (a * 481_000000000000000n) / SCALE, gasEstimate: 150_000n })),
+    );
+    await fetchYscvxCrvLpZapOutRoute({
+      fromAddress: USER,
+      inputToken: YSCVXCRV_LP.STAKEDAO_VAULT,
+      outputToken: YSCVXCRV_LP.CRV,
+      amountIn: (1000n * SCALE).toString(),
+      slippage: "100",
+    });
+    const { actions } = mocks.fetchBundle.mock.calls[0][0] as { actions: EnsoBundleAction[] };
+    expect(actions.some((a) => a.args.address === YSCVXCRV_LP.MAVERICK_ROUTER && a.args.method === "exactInputSingle")).toBe(true);
+    expect(actions.some((a) => a.args.method === "exchange")).toBe(false);
+  });
+
+  it("keeps the Curve exit when Maverick is lower and gas pricing is unavailable", async () => {
+    mocks.readGasCostPerUnitYscvxCrv.mockResolvedValue(null);
+    mocks.quoteMaverickCrvToYscvxCrvBatch.mockImplementation(async (amts: bigint[]) =>
+      amts.map((a) => ({ out: (a * 481_000000000000000n) / SCALE, gasEstimate: 150_000n })),
+    );
+    await fetchYscvxCrvLpZapOutRoute({
+      fromAddress: USER,
+      inputToken: YSCVXCRV_LP.STAKEDAO_VAULT,
+      outputToken: YSCVXCRV_LP.CRV,
+      amountIn: (1000n * SCALE).toString(),
+      slippage: "100",
+    });
+    const { actions } = mocks.fetchBundle.mock.calls[0][0] as { actions: EnsoBundleAction[] };
+    expect(actions.some((a) => a.args.method === "exchange")).toBe(true);
+  });
+
   it("refines large cvxCRV balanced split under nonlinear Curve slippage so CRV matches exact pool ratio", async () => {
     mocks.quoteCurveCvxCrvToCrv.mockImplementation(async (amt: bigint) => {
       const baseRate = 418_200000000000000n;

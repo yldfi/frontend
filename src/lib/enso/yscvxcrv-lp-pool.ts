@@ -15,6 +15,60 @@ export const MAVERICK_ONLY_OVERHEAD_GAS = 40_000n;
 /** Extra gas overhead when adding Maverick as a second leg alongside Enso+vault. */
 export const MAVERICK_SPLIT_OVERHEAD_GAS = 55_000n;
 export const DEFAULT_MAVERICK_SWAP_GAS = 160_000n;
+/**
+ * Extra gas of a balanced yscvxCRV zap-in over the single-sided deposit when the
+ * CRV leg is yscvxCRV.redeem() + Curve cvxCRV/CRV exchange (measured on a mainnet
+ * simulation: 1,634,913 vs 1,011,906 total gas, ~623k).
+ */
+export const BALANCED_REDEEM_CURVE_EXTRA_GAS = 625_000n;
+/**
+ * Extra gas of a balanced yscvxCRV zap-in over the single-sided deposit when the
+ * CRV leg is a Maverick V2 swap (router swap ~150k, plus approval and the
+ * balanced add_liquidity wrapper). Measured through the real router on a mainnet
+ * fork: +204k (a 10k deposit against a 1k one) and ~218k in an action replay.
+ */
+export const BALANCED_MAVERICK_EXTRA_GAS = 220_000n;
+/**
+ * Extra gas of a balanced cvxCRV zap-in over the single-sided cvxCRV -> yscvxCRV
+ * deposit: one Curve cvxCRV/CRV exchange (~105k) plus the balanced add_liquidity
+ * wrapper (~70k). Measured once through the real router on a mainnet fork: +188k
+ * (a 12k deposit against a 2k one).
+ */
+export const BALANCED_CVXCRV_EXTRA_GAS = 200_000n;
+/**
+ * Gas of the yscvxCRV -> CRV exit legs used to compare venues on zap-out:
+ * ERC-4626 redeem (~549k) + Curve cvxCRV/CRV exchange (~105k) + approvals, versus
+ * a Maverick router swap (~150k) + approval. Only the difference (~500k) matters.
+ * Not measured end to end; the zap-in data puts the same gap at ~405k-450k.
+ */
+export const EXIT_REDEEM_CURVE_LEG_GAS = 680_000n;
+export const EXIT_MAVERICK_LEG_GAS = 180_000n;
+/**
+ * Largest additional shortfall (bps) of the pool's yscvxCRV bid below the market
+ * exit price that a single-sided yscvxCRV deposit may cause before the balanced
+ * route is forced regardless of gas.
+ */
+export const DIRECT_DEPOSIT_MAX_OVERSHOOT_BPS = 200n;
+/**
+ * When no balanced quote is available at all, a single-sided deposit is refused
+ * if it alone would move the pool's yscvxCRV bid by more than this (bps).
+ */
+export const DIRECT_DEPOSIT_MAX_UNPRICED_MOVE_BPS = 200n;
+/**
+ * The price guard may force the balanced route only while it costs at most this
+ * much (bps of the single-sided LP), counting the balanced route's extra gas.
+ */
+export const GUARD_MAX_LP_SACRIFICE_BPS = 100n;
+/** Extra LP (bps) the balanced route must mint to win when live gas pricing is unavailable. */
+export const BALANCED_FALLBACK_MIN_ADVANTAGE_BPS = 10n;
+/**
+ * Tick window for Maverick quotes, relative to the pool's active tick region (the kind-15 pool sits near
+ * tick 150). A zero limit reverts when selling token A; an unbounded one (INT32 extremes) makes a swap that
+ * exhausts the pool's liquidity walk empty ticks until the node gives up (seconds, then provider cooldowns).
+ * Within this window a swap larger than the pool's depth returns a partial fill, which the quote rejects.
+ */
+const MAVERICK_TICK_LIMIT_SELL_A = 10_000;
+const MAVERICK_TICK_LIMIT_SELL_B = -10_000;
 /** Fractions of the CRV->yscvxCRV sell leg considered for Maverick V2. */
 export const MAVERICK_SPLIT_CANDIDATES = [0, 10, 25, 50, 75, 100] as const;
 
@@ -215,7 +269,13 @@ export async function quoteMaverickCrvToYscvxCrvBatch(
           encodeFunctionData({
             abi: MAVERICK_QUOTER_ABI,
             functionName: "calculateSwap",
-            args: [YSCVXCRV_LP.MAVERICK_POOL, amount, tokenAIn, false, 0],
+            args: [
+              YSCVXCRV_LP.MAVERICK_POOL,
+              amount,
+              tokenAIn,
+              false,
+              tokenAIn ? MAVERICK_TICK_LIMIT_SELL_A : MAVERICK_TICK_LIMIT_SELL_B,
+            ],
           }),
         );
         if (!hex) return { out: 0n, gasEstimate: 0n };
@@ -500,6 +560,138 @@ function toStableLiquidityParams(state: YscvxCrvPoolState) {
     adminFee: state.adminFee,
     totalSupply: state.totalSupply,
   };
+}
+
+/**
+ * Pool's marginal bid for 1 yscvxCRV in CRV (1e18 scaled), from exact pool math.
+ * `balances` overrides the state's balances (e.g. after a candidate deposit).
+ */
+export function poolYscvxCrvBidInCrv(
+  state: YscvxCrvPoolState,
+  balances: readonly bigint[] = state.balances,
+): bigint {
+  return stableswapExact.getDyVariant(
+    { ...toStableLiquidityParams(state), balances: [...balances] },
+    1,
+    0,
+    SCALE,
+  );
+}
+
+/**
+ * How many bps the single-sided yscvxCRV deposit of `amountIn` pushes the pool's
+ * yscvxCRV bid further below `referenceBidCrv` (the market exit price of
+ * yscvxCRV in CRV, 1e18 scaled). A pool already below the reference only counts
+ * the increase; moves that bring the bid up to the reference count as 0.
+ */
+export function directDepositOvershootIncreaseBps(
+  state: YscvxCrvPoolState,
+  amountIn: bigint,
+  referenceBidCrv: bigint,
+): bigint {
+  if (amountIn <= 0n || referenceBidCrv <= 0n) return 0n;
+  const shortfallBps = (bid: bigint) =>
+    bid >= referenceBidCrv ? 0n : ((referenceBidCrv - bid) * 10_000n) / referenceBidCrv;
+  const before = shortfallBps(poolYscvxCrvBidInCrv(state));
+  const after = stableswapExact.calcAddLiquidityExact(toStableLiquidityParams(state), [0n, amountIn]);
+  const afterBps = shortfallBps(poolYscvxCrvBidInCrv(state, after.balances));
+  return afterBps > before ? afterBps - before : 0n;
+}
+
+/**
+ * How far (bps) a single-sided yscvxCRV deposit of `amountIn` lowers the pool's
+ * own yscvxCRV bid, without any external reference price. Used to refuse a
+ * single-sided deposit when no balanced route can be quoted.
+ */
+export function directDepositBidMoveBps(state: YscvxCrvPoolState, amountIn: bigint): bigint {
+  if (amountIn <= 0n) return 0n;
+  const before = poolYscvxCrvBidInCrv(state);
+  if (before <= 0n) return 0n;
+  const after = stableswapExact.calcAddLiquidityExact(toStableLiquidityParams(state), [0n, amountIn]);
+  const afterBid = poolYscvxCrvBidInCrv(state, after.balances);
+  return afterBid >= before ? 0n : ((before - afterBid) * 10_000n) / before;
+}
+
+export interface ZapInModeChoice {
+  useBalanced: boolean;
+  reason:
+    | "no-balanced-option"
+    | "price-guard"
+    | "guard-too-costly"
+    | "gas-unavailable"
+    | "net-of-gas";
+}
+
+/**
+ * Chooses between a single-sided yscvxCRV deposit and a balanced deposit.
+ *
+ * The balanced route mints more LP at large sizes but costs `balancedExtraGas`
+ * more gas. With live gas pricing both are compared in LP net of that gas. The
+ * single-sided route is refused when it would push the pool's yscvxCRV bid more
+ * than `DIRECT_DEPOSIT_MAX_OVERSHOOT_BPS` further below the market exit price
+ * (`directOvershootIncreaseBps`; null when no reference is available), because
+ * the pool is then left open to a backrun and to sandwiching. Without live gas
+ * pricing the previous fixed +10 bps LP rule applies.
+ */
+export function selectYscvxCrvZapInMode(params: {
+  amountIn: bigint;
+  directLp: bigint;
+  balancedLp: bigint;
+  balancedExtraGas: bigint;
+  /** yscvxCRV wei per 1 gas unit, or null when gas pricing is unavailable. */
+  gasCostPerUnitYscvxCrv: bigint | null;
+  directOvershootIncreaseBps: bigint | null;
+}): ZapInModeChoice {
+  const { amountIn, directLp, balancedLp, balancedExtraGas, gasCostPerUnitYscvxCrv } = params;
+  if (balancedLp <= 0n || amountIn <= 0n) {
+    return { useBalanced: false, reason: "no-balanced-option" };
+  }
+  const gasKnown = gasCostPerUnitYscvxCrv !== null && gasCostPerUnitYscvxCrv > 0n;
+  const extraGasLp = gasKnown
+    ? (balancedExtraGas * gasCostPerUnitYscvxCrv * directLp) / amountIn
+    : 0n;
+  if (
+    params.directOvershootIncreaseBps !== null &&
+    params.directOvershootIncreaseBps > DIRECT_DEPOSIT_MAX_OVERSHOOT_BPS
+  ) {
+    // The guard must not cost the depositor more than a small sacrifice, counting the
+    // balanced route's extra gas (in LP) when gas pricing is known.
+    const floor = (directLp * (10_000n - GUARD_MAX_LP_SACRIFICE_BPS)) / 10_000n;
+    return balancedLp - extraGasLp >= floor
+      ? { useBalanced: true, reason: "price-guard" }
+      : { useBalanced: false, reason: "guard-too-costly" };
+  }
+  if (!gasKnown) {
+    return {
+      useBalanced:
+        balancedLp * 10_000n > directLp * (10_000n + BALANCED_FALLBACK_MIN_ADVANTAGE_BPS),
+      reason: "gas-unavailable",
+    };
+  }
+  return { useBalanced: balancedLp > directLp + extraGasLp, reason: "net-of-gas" };
+}
+
+/**
+ * Chooses the venue for the yscvxCRV -> CRV exit leg: Maverick V2 direct, or
+ * redeem + Curve cvxCRV/CRV exchange. With live gas pricing (`crvPerGasUnit` =
+ * CRV wei per gas unit) the outputs are compared net of the legs' gas; without
+ * it the gross outputs decide. A venue with no quote is never chosen.
+ */
+export function selectYscvxCrvExitVenue(params: {
+  maverickOut: bigint;
+  curveOut: bigint;
+  crvPerGasUnit: bigint | null;
+}): "maverick" | "curve" | null {
+  const { maverickOut, curveOut, crvPerGasUnit } = params;
+  if (maverickOut <= 0n && curveOut <= 0n) return null;
+  if (maverickOut <= 0n) return "curve";
+  if (curveOut <= 0n) return "maverick";
+  if (crvPerGasUnit === null || crvPerGasUnit <= 0n) {
+    return maverickOut > curveOut ? "maverick" : "curve";
+  }
+  const maverickNet = maverickOut - EXIT_MAVERICK_LEG_GAS * crvPerGasUnit;
+  const curveNet = curveOut - EXIT_REDEEM_CURVE_LEG_GAS * crvPerGasUnit;
+  return maverickNet > curveNet ? "maverick" : "curve";
 }
 
 /** Exact LP minted by Curve yscvxCRV/CRV add_liquidity([crvAmount, ysAmount]). */

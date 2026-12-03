@@ -1235,6 +1235,60 @@ describe("route step amounts", () => {
       expect(result.routeInfo?.steps.find((step) => step.action === "Deposit")).toMatchObject({ tokenSymbol: "USDC", amount: "253.0000" });
     });
 
+    it("quotes the external vault's shares from its on-chain preview instead of a 1:1 guess (ysCVX -> yvUSDC-1)", async () => {
+      mockGetRouteData.mockResolvedValue({
+        amountOut: "253000000",
+        tx: { to: "0xroute", data: "0x1", value: "0" },
+        route: [],
+      });
+      const result = await fetchYldVaultToExternalVaultRoute({
+        fromAddress: TEST_WALLET,
+        sourceVault: VAULT_ADDRESSES.YSCVX,
+        sourceUnderlying: TOKENS.CVX,
+        targetVault: YVUSDC1_ADDRESS,
+        targetUnderlying: USDC_ADDRESS,
+        targetInterface: "erc4626",
+        targetSymbol: "yvUSDC-1",
+        targetProtocol: "Yearn",
+        amountIn: ONE_ETHER.toString(),
+        slippage: "100",
+      });
+      // The default RPC mock answers previewDeposit with 5.25e18; a 1:1 fallback would report ~253e6.
+      expect(result.amountsOut[YVUSDC1_ADDRESS.toLowerCase()]).toBe("5250000000000000000");
+    });
+
+    it("fails closed when the external vault's share preview cannot be read (ysCVX -> yvUSDC-1)", async () => {
+      mockGetRouteData.mockResolvedValue({
+        amountOut: "253000000",
+        tx: { to: "0xroute", data: "0x1", value: "0" },
+        route: [],
+      });
+      const previewFetch = globalThis.fetch;
+      globalThis.fetch = vi.fn(async (url, init) => {
+        const body = JSON.parse(String(init?.body ?? "{}"));
+        if (!Array.isArray(body) && body.method === "eth_call" && String(body.params?.[0]?.data).startsWith("0xef8b30f7")) {
+          return makeRpcResponse("0x");
+        }
+        return previewFetch(url, init);
+      }) as unknown as typeof fetch;
+      await expect(
+        fetchYldVaultToExternalVaultRoute({
+          fromAddress: TEST_WALLET,
+          sourceVault: VAULT_ADDRESSES.YSCVX,
+          sourceUnderlying: TOKENS.CVX,
+          targetVault: YVUSDC1_ADDRESS,
+          targetUnderlying: USDC_ADDRESS,
+          targetInterface: "erc4626",
+          targetSymbol: "yvUSDC-1",
+          targetProtocol: "Yearn",
+          amountIn: ONE_ETHER.toString(),
+          slippage: "100",
+        }),
+      ).rejects.toThrow(/Failed to estimate external vault shares/);
+      // the failed preview stops the route before the billed bundle compile
+      expect(mockGetBundleData).not.toHaveBeenCalled();
+    });
+
     it("delivers CVX to the user on yspxCVX -> CVX and reports the CVX amount", async () => {
       const result = await fetchPxCvxZapOutRoute({
         fromAddress: TEST_WALLET,

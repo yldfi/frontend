@@ -407,6 +407,74 @@ describe("generalized Curve LP route builders", () => {
     ).toBe(true);
   });
 
+  describe("when the swap leg cannot be quoted", () => {
+    const poolState = {
+      balances: [100_000_000_000n, 900_000n * CURVE_SCALE] as [bigint, bigint], // 100k USDT / 900k crvUSD (heavy)
+      rates: [10n ** 30n, CURVE_SCALE] as [bigint, bigint],
+      totalSupply: 1_000_000n * CURVE_SCALE,
+    };
+    const zapIn = (inputToken: string, amountIn: string) =>
+      fetchCurveLpZapInRoute({
+        fromAddress: TEST_USER,
+        inputToken,
+        outputToken: CRVUSD_USDT_POOL,
+        amountIn,
+        slippage: "100",
+      });
+
+    beforeEach(() => {
+      mocks.resolveVerifiedCurveLpTarget.mockResolvedValue(CRVUSD_USDT_NG_TARGET);
+      mocks.readCurveTwoCoinPoolState.mockResolvedValue(poolState);
+      mocks.quoteCurveAddLiquidity.mockResolvedValue(900n * CURVE_SCALE);
+    });
+
+    it("refuses a large single-sided deposit into the heavy coin, but allows a small one", async () => {
+      mocks.estimateRouteOutput.mockRejectedValue(new Error("Enso unavailable"));
+      await expect(zapIn(CRVUSD, (100_000n * CURVE_SCALE).toString())).rejects.toThrow(/Could not quote a balanced zap-in/); // 11% of reserve
+      expect(mocks.fetchBundle).not.toHaveBeenCalled();
+      await zapIn(CRVUSD, (1_000n * CURVE_SCALE).toString()); // 0.1% of reserve
+      expect(mocks.fetchBundle).toHaveBeenCalledTimes(1);
+    });
+
+    it("also refuses when the quote resolves to zero instead of throwing", async () => {
+      mocks.estimateRouteOutput.mockResolvedValue("0");
+      await expect(zapIn(CRVUSD, (100_000n * CURVE_SCALE).toString())).rejects.toThrow(/Could not quote a balanced zap-in/);
+    });
+
+    it("refuses when the balanced add_liquidity quote is zero after a good swap quote", async () => {
+      mocks.estimateRouteOutput.mockImplementation(async (_f: string, _in: string, tokenOut: string, amt: string) =>
+        tokenOut.toLowerCase() === USDT.toLowerCase() ? (BigInt(amt) / 10n ** 12n).toString() : amt,
+      );
+      mocks.quoteCurveAddLiquidity.mockResolvedValueOnce(900n * CURVE_SCALE).mockResolvedValueOnce(0n);
+      await expect(zapIn(CRVUSD, (100_000n * CURVE_SCALE).toString())).rejects.toThrow(/Could not quote a balanced zap-in/);
+    });
+
+    it("refuses an arbitrary-input zap-in whose balanced deposit cannot be priced when the heavy-coin deposit is large", async () => {
+      mocks.estimateRouteOutput.mockImplementation(async (_f: string, _in: string, tokenOut: string, amt: string) =>
+        tokenOut.toLowerCase() === USDT.toLowerCase() ? amt : (BigInt(amt) * 10n ** 12n).toString(),
+      );
+      // heavy-only quote succeeds, balanced quote comes back zero
+      mocks.quoteCurveAddLiquidity.mockResolvedValueOnce(900n * CURVE_SCALE).mockResolvedValueOnce(0n);
+      await expect(zapIn(USDC, "200000000000")).rejects.toThrow(/Could not quote a balanced zap-in/); // 200k of a 900k crvUSD reserve
+      expect(mocks.fetchBundle).not.toHaveBeenCalled();
+    });
+
+    it("refuses a large deposit into the scarce coin too: reserves are not the fair price", async () => {
+      // 10,000 USDT is 10% of the scarce USDT reserve. A single-sided deposit of this size into an
+      // off-balance pool pushes its price off market and gets backrun (the yscvxCRV/CRV pool lost
+      // ~40% of a 14.5k CRV single-sided deposit this way).
+      mocks.estimateRouteOutput.mockRejectedValue(new Error("Enso unavailable"));
+      await expect(zapIn(USDT, "10000000000")).rejects.toThrow(/Could not quote a balanced zap-in/);
+      expect(mocks.fetchBundle).not.toHaveBeenCalled();
+    });
+
+    it("allows a small deposit into the scarce coin", async () => {
+      mocks.estimateRouteOutput.mockRejectedValue(new Error("Enso unavailable"));
+      await zapIn(USDT, "1000000000"); // 1,000 USDT = 1% of the USDT reserve
+      expect(mocks.fetchBundle).toHaveBeenCalledTimes(1);
+    });
+  });
+
   it("builds legacy heavy-side Zap Out from Convex DepositToken to ETH with dynamic floor + ETH unwrap", async () => {
     mocks.resolveVerifiedCurveLpTarget.mockResolvedValue(CRVUSD_USDC_CVX_TARGET);
     mocks.readCurveTwoCoinPoolState.mockResolvedValue({
