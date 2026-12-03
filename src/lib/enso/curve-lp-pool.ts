@@ -1,6 +1,6 @@
 import { decodeAbiParameters, encodeFunctionData, parseAbi } from "viem";
 import { computeCurveLpNavUsd } from "@yldfi/enso-core/curve-lp";
-import { batchRpcCalls } from "@/lib/curve";
+import { batchRpcCalls, stableswapExact } from "@/lib/curve";
 import { rpcWithFallback } from "./api";
 import type { CurvePoolVariant, VerifiedCurveLpTarget } from "./curve-lp-registry";
 
@@ -27,6 +27,11 @@ export interface CurveTwoCoinPoolState {
   /** Rate multipliers scaling raw token balances to 1e18 comparable value units. */
   rates: [bigint, bigint];
   totalSupply: bigint;
+}
+
+/** Exact StableSwap math for a pool, verified against the pool's own `get_dy` (see `readCurveExactPoolModel`). */
+export interface CurveExactPoolModel {
+  params: Parameters<typeof stableswapExact.getDyVariant>[0];
 }
 
 export interface GenericBalancedSplit {
@@ -109,6 +114,105 @@ export async function readCurveTwoCoinPoolState(
     rates,
     totalSupply,
   };
+}
+
+const EXACT_POOL_ABI = parseAbi([
+  "function A_precise() view returns (uint256)",
+  "function fee() view returns (uint256)",
+  "function offpeg_fee_multiplier() view returns (uint256)",
+  "function admin_fee() view returns (uint256)",
+  "function get_dy(int128 i, int128 j, uint256 dx) view returns (uint256)",
+]);
+
+/**
+ * Builds exact StableSwap math for a 2-coin pool and checks it against the pool: the model is only
+ * returned if it reproduces the pool's own `get_dy` in both directions at a probe size (0.1% of each
+ * reserve). Pools that do not match (other contract families, odd rounding, state that moved between
+ * the reads) return null and callers keep their un-modelled rule.
+ */
+export async function readCurveExactPoolModel(
+  target: Pick<VerifiedCurveLpTarget, "pool" | "poolVariant">,
+  state: CurveTwoCoinPoolState,
+): Promise<CurveExactPoolModel | null> {
+  try {
+    const dx0 = state.balances[0] / 1000n > 0n ? state.balances[0] / 1000n : 1n;
+    const dx1 = state.balances[1] / 1000n > 0n ? state.balances[1] / 1000n : 1n;
+    const pool = target.pool;
+    const [offpegHex, mandatory] = await Promise.all([
+      ethCallRaw(pool, encodeFunctionData({ abi: EXACT_POOL_ABI, functionName: "offpeg_fee_multiplier" })),
+      batchRpcCalls([
+        { to: pool, data: encodeFunctionData({ abi: EXACT_POOL_ABI, functionName: "A_precise" }) },
+        { to: pool, data: encodeFunctionData({ abi: EXACT_POOL_ABI, functionName: "fee" }) },
+        { to: pool, data: encodeFunctionData({ abi: EXACT_POOL_ABI, functionName: "admin_fee" }) },
+        { to: pool, data: encodeFunctionData({ abi: EXACT_POOL_ABI, functionName: "get_dy", args: [0n, 1n, dx0] }) },
+        { to: pool, data: encodeFunctionData({ abi: EXACT_POOL_ABI, functionName: "get_dy", args: [1n, 0n, dx1] }) },
+      ]),
+    ]);
+    const [ampPrecise, fee, adminFee, dy01, dy10] = mandatory;
+    if (ampPrecise == null || fee == null || adminFee == null || dy01 == null || dy10 == null) return null;
+    const offpeg = offpegHex ? BigInt(offpegHex) : 0n;
+
+    const variants = target.poolVariant === "ng" ? (["ng"] as const) : (["plain", "legacy"] as const);
+    for (const variant of variants) {
+      const params = {
+        variant,
+        balances: [...state.balances],
+        rates: [...state.rates],
+        A: ampPrecise / 100n,
+        ampPrecise,
+        fee,
+        offpegFeeMultiplier: offpeg,
+        adminFee,
+        totalSupply: state.totalSupply,
+      } as CurveExactPoolModel["params"];
+      try {
+        if (
+          stableswapExact.getDyVariant(params, 0, 1, dx0) === dy01 &&
+          stableswapExact.getDyVariant(params, 1, 0, dx1) === dy10
+        ) {
+          return { params };
+        }
+      } catch {
+        // try the next variant
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/** The pool's marginal bid for `dxUnit` of coin `i`, in coin (1 - i) native units. */
+export function curveBidForCoin(
+  model: CurveExactPoolModel,
+  i: 0 | 1,
+  dxUnit: bigint,
+  balances: readonly bigint[] = model.params.balances,
+): bigint {
+  return stableswapExact.getDyVariant({ ...model.params, balances: [...balances] }, i, i === 0 ? 1 : 0, dxUnit);
+}
+
+/**
+ * How many bps adding `amounts` pushes the pool's bid for coin `i` further from `referenceBid` (the market
+ * price of `dxUnit` of coin i in the other coin's native units), in either direction. A move toward the
+ * reference counts as 0.
+ */
+export function curveDepositDeviationIncreaseBps(
+  model: CurveExactPoolModel,
+  amounts: readonly [bigint, bigint],
+  i: 0 | 1,
+  dxUnit: bigint,
+  referenceBid: bigint,
+): bigint {
+  if ((amounts[0] <= 0n && amounts[1] <= 0n) || referenceBid <= 0n || dxUnit <= 0n) return 0n;
+  const deviationBps = (bid: bigint) => {
+    const gap = bid >= referenceBid ? bid - referenceBid : referenceBid - bid;
+    return (gap * 10_000n) / referenceBid;
+  };
+  const before = deviationBps(curveBidForCoin(model, i, dxUnit));
+  const after = stableswapExact.calcAddLiquidityExact(model.params, [...amounts]);
+  const afterBps = deviationBps(curveBidForCoin(model, i, dxUnit, after.balances));
+  return afterBps > before ? afterBps - before : 0n;
 }
 
 /**
