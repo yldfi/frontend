@@ -456,6 +456,8 @@ async function resolvePoolMetadata(
  */
 export async function resolveVerifiedCurveLpTarget(
   address: string,
+  /** Called when the answer is incomplete (a probe did not run or metadata could not be read): do not cache it. */
+  onIncomplete?: () => void,
 ): Promise<VerifiedCurveLpTarget | null> {
   if (!/^0x[a-fA-F0-9]{40}$/.test(address)) return null;
   const lower = address.toLowerCase();
@@ -735,7 +737,8 @@ export async function resolveVerifiedCurveLpTarget(
   }
 
   if (!verified) {
-    if (!probeFailed) targetCache.set(lower, { at: now, value: null });
+    if (probeFailed) onIncomplete?.();
+    else targetCache.set(lower, { at: now, value: null });
     return null;
   }
 
@@ -759,6 +762,7 @@ export async function resolveVerifiedCurveLpTarget(
   };
 
   if (!poolMeta.incomplete && !probeFailed) targetCache.set(lower, { at: now, value: resolved });
+  else onIncomplete?.();
   return resolved;
 }
 
@@ -811,8 +815,13 @@ export async function fetchVerifiedCurveLpTarget(
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ address }),
       });
-      if (!res.ok) return null;
-      const data = (await res.json()) as { target: VerifiedCurveLpTarget | null };
+      if (!res.ok) {
+        clientTargetCache.delete(lower);
+        return null;
+      }
+      const data = (await res.json()) as { target: VerifiedCurveLpTarget | null; incomplete?: boolean };
+      // An incomplete answer (RPC trouble on the server) must not stick for the whole session.
+      if (data.incomplete) clientTargetCache.delete(lower);
       return data.target ?? null;
     } catch {
       clientTargetCache.delete(lower);

@@ -522,16 +522,21 @@ export async function fetchCurveLpZapInRoute(params: {
     // How far a single-sided deposit would push the pool's price for the input coin further from the market
     // price (the swap quote), where exact pool maths verified against the pool is available.
     const inputDxUnit = 10n ** BigInt(target.coinDecimals[inputCoinIdx] ?? 18);
-    const directOvershootBps =
-      exactModel && fullOtherOut > 0n
-        ? curveDepositDeviationIncreaseBps(
-            exactModel,
-            directAmounts,
-            inputCoinIdx,
-            inputDxUnit,
-            (inputDxUnit * fullOtherOut) / amountInBig,
-          )
-        : null;
+    // The model is verified against get_dy only; if the add-liquidity maths throws, keep the old rule.
+    let directOvershootBps: bigint | null = null;
+    if (exactModel && fullOtherOut > 0n) {
+      try {
+        directOvershootBps = curveDepositDeviationIncreaseBps(
+          exactModel,
+          directAmounts,
+          inputCoinIdx,
+          inputDxUnit,
+          (inputDxUnit * fullOtherOut) / amountInBig,
+        );
+      } catch {
+        directOvershootBps = null;
+      }
+    }
 
     let useBalanced = false;
     let keepAmt = amountInBig;
@@ -713,16 +718,20 @@ export async function fetchCurveLpZapInRoute(params: {
     const singleFullOut = singleIdx === 0 ? full0Out : full1Out;
     const otherFullOut = singleIdx === 0 ? full1Out : full0Out;
     const singleDxUnit = 10n ** BigInt(target.coinDecimals[singleIdx] ?? 18);
-    const singleOvershootBps =
-      exactModel && singleFullOut > 0n && otherFullOut > 0n
-        ? curveDepositDeviationIncreaseBps(
-            exactModel,
-            heavySingleAmounts,
-            singleIdx,
-            singleDxUnit,
-            (singleDxUnit * otherFullOut) / singleFullOut,
-          )
-        : null;
+    let singleOvershootBps: bigint | null = null;
+    if (exactModel && singleFullOut > 0n && otherFullOut > 0n) {
+      try {
+        singleOvershootBps = curveDepositDeviationIncreaseBps(
+          exactModel,
+          heavySingleAmounts,
+          singleIdx,
+          singleDxUnit,
+          (singleDxUnit * otherFullOut) / singleFullOut,
+        );
+      } catch {
+        singleOvershootBps = null;
+      }
+    }
     if (forCoin0 > 0n && forCoin1 > 0n && balancedLp <= 0n) {
       // The balanced deposit could not be priced: only continue single-sided into the heavy coin
       // when that deposit is a small share of the heavy coin's reserve.

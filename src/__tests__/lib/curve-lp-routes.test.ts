@@ -297,6 +297,19 @@ describe("Curve LP registry probe failures", () => {
     expect(mocks.rpcWithFallback.mock.calls.length).toBeGreaterThan(callsAfterFirst);
   });
 
+  it("reports an incomplete answer to the caller, and not a genuine negative", async () => {
+    const actual = await registry();
+    const onIncomplete = vi.fn();
+    mocks.rpcWithFallback.mockRejectedValue(new Error("rpc down"));
+    await actual.resolveVerifiedCurveLpTarget(LP, onIncomplete);
+    expect(onIncomplete).toHaveBeenCalledTimes(1);
+
+    onIncomplete.mockClear();
+    mocks.rpcWithFallback.mockResolvedValue({ result: encodeTuple(Array.from({ length: 8 }, () => NO)) });
+    await actual.resolveVerifiedCurveLpTarget(LP, onIncomplete);
+    expect(onIncomplete).not.toHaveBeenCalled();
+  });
+
   it("does not cache 'not a Curve LP' when the probe reply cannot be decoded", async () => {
     const actual = await registry();
     mocks.rpcWithFallback.mockResolvedValue({ result: "0x1234" });
@@ -574,6 +587,13 @@ describe("generalized Curve LP route builders", () => {
       mocks.readCurveExactPoolModel.mockResolvedValue(null);
       await zapIn(USDC, "400000000000");
       expect(routes()).toHaveLength(1); // single-sided into the heavy coin
+    });
+
+    it("keeps the +10 bps rule when the deposit maths throws", async () => {
+      // A model that passed get_dy verification but cannot price an add_liquidity
+      mocks.readCurveExactPoolModel.mockResolvedValue({ params: { ...exactModel.params, rates: [] } });
+      await zapIn(CRVUSD, (400_000n * CURVE_SCALE).toString());
+      expect(hasSwap()).toBe(false);
     });
 
     it("keeps the +10 bps rule alone when no verified pool maths is available", async () => {
