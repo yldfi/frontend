@@ -34,6 +34,8 @@ All executions succeeded in these runs. Before the change, with the same harness
 
 **Caveat on testing exits against live Enso quotes:** the cvxCRV/CRV pool and CVX pools move about 1% within a few minutes. A fork older than roughly a minute when the route is built reverted some CVX-based exits (and an earlier yscvxCRV → USDC exit) at 50 bps; the same routes passed when built and executed right after the fork started, so those failures were stale state, not routing.
 
+**Live-state check (no fork):** the same builders were also run against live Enso quotes and simulated as Tenderly bundles at the latest block (holdings seeded by token transfers from large holders inside the bundle, then approve and the protected route transaction), which removes the fork-lag problem above. Six exits, 50 bps: yscvxCRV LP → USDC 0.9993, crvUSD/USDC LP → USDT 1.0000, uCRV → USDC 0.9968, mooCvxCRV → USDC 0.9990, ysCVX → yvUSDC-1 1.0093 passed; mooCvxCVX → USDC reverted (`AmountTooLow`). Four more trials of the two CVX-based exits: 7 of 8 passed (fills 0.9961–1.0088) and one ysCVX → yvUSDC-1 run reverted (`AmountTooLow`). So on live state the CVX-based exits to USDC still revert occasionally at 50 bps (2 of about 10 runs); the route Enso picks and its fill vary by more than the 0.5% minimum. That is independent of this change (the minimum is never higher than before) and is open: a wider default for these exits or a minimum derived from a fresher quote would be the next step.
+
 Unit: new route-level cases in `route-step-amounts.test.ts`, `yscvxcrv-lp-routes.test.ts` and `curve-lp-routes.test.ts` check the reported amount is the restricted quote and the floor is still 95% of the standalone estimate.
 
 ## Not exercised
