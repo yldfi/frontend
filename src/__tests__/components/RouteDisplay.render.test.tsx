@@ -25,8 +25,43 @@ describe("RouteDisplay rendering", () => {
     expect(container.textContent).not.toContain("Deposit pxCVX into uCVX into Llama Airforce");
   });
 
-  it("hides repeated protocol text on the terminal receive step", () => {
+  it("shows a per-coin breakdown with shares under a balanced add-liquidity step", () => {
     const { container } = render(
+      <RouteDisplay
+        routeInfo={{
+          steps: [
+            {
+              tokenSymbol: "yscvxCRV",
+              amount: "10,000.0000",
+              action: "Add Liquidity",
+              description: "balanced CRV + yscvxCRV",
+              protocol: "Curve",
+              legs: [
+                { tokenSymbol: "CRV", tokenAddress: "0xd533a949740bb3306d119cc777fa900ba034cd52", amount: "416.8000", shareBps: 436 },
+                { tokenSymbol: "yscvxCRV", tokenAddress: "0xca960e6df1150100586c51382f619efcccf72706", amount: "9,132.0779", shareBps: 9564 },
+              ],
+            },
+          ],
+        }}
+      />,
+    );
+
+    expect(container.textContent).toContain("416.8000CRV");
+    expect(container.textContent).toContain("4.4%");
+    expect(container.textContent).toContain("9,132.0779yscvxCRV");
+    expect(container.textContent).toContain("95.6%");
+    expect(container.textContent).toContain("a)");
+    expect(container.textContent).toContain("b)");
+    // Both coins keep their real token logos inside the breakdown.
+    expect(screen.getAllByAltText("CRV").map((img) => img.getAttribute("src"))).toContain(
+      "/tokens/crv.png",
+    );
+    expect(screen.getAllByAltText("yscvxCRV").map((img) => img.getAttribute("src"))).toContain(
+      "/yscvxcrv-64.png",
+    );
+  });
+
+  it("hides repeated protocol text on the terminal receive step", () => {    const { container } = render(
       <RouteDisplay
         routeInfo={{
           steps: [

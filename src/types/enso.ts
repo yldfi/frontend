@@ -165,6 +165,16 @@ export interface RouteStep {
   bonusAmount?: string;     // Optional: bonus amount (e.g., "2.5" extra tokens vs 1:1 mint)
   bonusSymbol?: string;     // Optional: token symbol for bonus (e.g., "pxCVX")
   slippage?: number;        // Optional: price-impact % for this step (e.g., 8.03 for 8.03% loss vs market mid-price)
+  legs?: RouteStepLeg[];    // Optional: per-token breakdown of a multi-token step (e.g. a balanced add_liquidity)
+}
+
+// One coin deposited into / withdrawn from a pool by a multi-token route step.
+export interface RouteStepLeg {
+  tokenSymbol: string;      // Token symbol shown in the breakdown list
+  tokenAddress?: string;    // Address for icon lookup
+  amount: string;           // Formatted amount for this coin
+  rawAmount?: string;       // Raw token amount, for quote math
+  shareBps?: number;        // Share of the step's deposit/withdrawal, in bps (10000 = 100%)
 }
 
 // Route info for display

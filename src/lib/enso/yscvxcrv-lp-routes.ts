@@ -27,6 +27,7 @@ import {
   rawApproveCallAction,
   rawCallConsumingInput,
   type BundleAmountRef,
+  type RouteTraceLeg,
 } from "./bundle-helpers";
 import { ENSO_SHORTCUTS, ETH_ADDRESS, isNativeETH } from "./constants";
 import { getTokenSymbol } from "./tokens";
@@ -309,6 +310,30 @@ function capBalancedDepositAmounts(
   }
   const ysCap = (crvAmount * bal1) / bal0;
   return [crvAmount, ysAmount < ysCap ? ysAmount : ysCap];
+}
+
+/**
+ * Per-coin breakdown for a balanced add_liquidity step so the route display can
+ * show what actually goes into the pool and in what proportion. Shares are taken
+ * from rate-normalised amounts, so they stay correct if the pool's rates diverge.
+ */
+function balancedDepositLegs(
+  poolState: YscvxCrvPoolState,
+  crvAmount: bigint,
+  ysAmount: bigint,
+): RouteTraceLeg[] | undefined {
+  if (crvAmount <= 0n || ysAmount <= 0n) return undefined;
+  const crvRate = poolState.rates[0] > 0n ? poolState.rates[0] : SCALE;
+  const ysRate = poolState.rates[1] > 0n ? poolState.rates[1] : SCALE;
+  const normalizedCrv = (crvAmount * crvRate) / SCALE;
+  const normalizedYs = (ysAmount * ysRate) / SCALE;
+  const total = normalizedCrv + normalizedYs;
+  if (total <= 0n) return undefined;
+  const crvShareBps = Number((normalizedCrv * 10_000n) / total);
+  return [
+    { tokenAddress: YSCVXCRV_LP.CRV, amount: crvAmount, shareBps: crvShareBps },
+    { tokenAddress: YSCVXCRV_LP.YSCVXCRV, amount: ysAmount, shareBps: 10_000 - crvShareBps },
+  ];
 }
 
 /**
@@ -735,6 +760,10 @@ export async function fetchYscvxCrvLpZapInRoute(params: {
           action: "Add Liquidity",
           description: "balanced CRV + yscvxCRV",
           protocol: "Curve",
+          legs: balancedDepositLegs(
+            poolState,
+            ...capBalancedDepositAmounts(poolState, balCrvOut, balForYscvxCrv),
+          ),
         }),
       );
       appendWrapLpToTarget(actions, target, ref(addIdx), params.fromAddress);
@@ -751,6 +780,7 @@ export async function fetchYscvxCrvLpZapInRoute(params: {
     let balForCrv = 0n;
     let balForYscvxCrv = amountInBig;
     let balCrvOut = 0n;
+    let ysOut = 0n;
     let balancedLp = 0n;
     let gasCostPerUnitYscvxCrv: bigint | null = null;
     let directOvershootBps: bigint | null = null;
@@ -771,7 +801,7 @@ export async function fetchYscvxCrvLpZapInRoute(params: {
         balForCrv = split.forCrv;
         balForYscvxCrv = split.forYscvxCrv;
         balCrvOut = await quoteCurveCvxCrvToCrv(balForCrv);
-        let ysOut = (balForYscvxCrv * SCALE) / poolState.yscvxCrvAssetsPerShare;
+        ysOut = (balForYscvxCrv * SCALE) / poolState.yscvxCrvAssetsPerShare;
 
         if (balCrvOut > 0n && bal1 > 0n) {
           const targetCrv = (ysOut * bal0) / bal1;
@@ -916,6 +946,7 @@ export async function fetchYscvxCrvLpZapInRoute(params: {
           action: "Add Liquidity",
           description: "balanced CRV + yscvxCRV",
           protocol: "Curve",
+          legs: balancedDepositLegs(poolState, ...capBalancedDepositAmounts(poolState, balCrvOut, ysOut)),
         }),
       );
       appendWrapLpToTarget(actions, target, ref(addIdx), params.fromAddress);
@@ -1149,6 +1180,7 @@ export async function fetchYscvxCrvLpZapInRoute(params: {
               ? "balanced CRV + yscvxCRV"
               : "to yscvxCRV/CRV pool",
           protocol: "Curve",
+          legs: crvKeep > 0n ? balancedDepositLegs(poolState, effCrv, effYs) : undefined,
         }),
       );
       appendWrapLpToTarget(actions, target, ref(addIdx), params.fromAddress);
@@ -1295,6 +1327,10 @@ export async function fetchYscvxCrvLpZapInRoute(params: {
             ? "balanced CRV + yscvxCRV"
             : "to yscvxCRV/CRV pool",
         protocol: "Curve",
+        legs:
+          forCrv > 0n && forYscvxCrv > 0n
+            ? balancedDepositLegs(poolState, effCrv, effYs)
+            : undefined,
       }),
     );
     appendWrapLpToTarget(actions, target, ref(addIdx), params.fromAddress);
