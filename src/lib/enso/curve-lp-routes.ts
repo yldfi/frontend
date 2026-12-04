@@ -472,6 +472,36 @@ function genericDepositLegs(
   ];
 }
 
+/** Scarce-side dust the on-chain cap leaves behind, as a returned-to-wallet step. */
+function pushGenericLeftoverStep(
+  steps: RouteStep[],
+  target: VerifiedCurveLpTarget,
+  poolState: CurveTwoCoinPoolState,
+  amounts: [bigint, bigint],
+): void {
+  const [coin0, coin1] = target.coins;
+  const [dep0, dep1] = capGenericDepositAmounts(poolState, amounts);
+  const dust0 = amounts[0] - dep0;
+  const dust1 = amounts[1] - dep1;
+  if (dust0 > 0n) {
+    steps.push(createRouteStep({
+      tokenAddress: coin0,
+      amount: dust0,
+      action: "Leftover",
+      description: "returned to wallet",
+      protocol: "yld",
+    }));
+  } else if (dust1 > 0n) {
+    steps.push(createRouteStep({
+      tokenAddress: coin1,
+      amount: dust1,
+      action: "Leftover",
+      description: "returned to wallet",
+      protocol: "yld",
+    }));
+  }
+}
+
 /**
  * Generalized balanced Zap In for any canonical 2-coin Curve StableSwap (NG or Legacy)
  * LP token or its Curve Gauge / Stake DAO / Convex / Yearn V2 wrappers.
@@ -726,6 +756,7 @@ export async function fetchCurveLpZapInRoute(params: {
               : undefined,
         }),
       );
+      if (keepAmt > 0n && balancedAmounts) pushGenericLeftoverStep(steps, target, poolState, balancedAmounts);
       appendWrapGenericLpToTarget(actions, target, lpRef, params.fromAddress);
     }
   } else {
@@ -910,6 +941,7 @@ export async function fetchCurveLpZapInRoute(params: {
           legs: genericDepositLegs(target, poolState, [leg0Out, leg1Out]),
         }),
       );
+      pushGenericLeftoverStep(steps, target, poolState, [leg0Out, leg1Out]);
       appendWrapGenericLpToTarget(actions, target, lpRef, params.fromAddress);
     }
   }

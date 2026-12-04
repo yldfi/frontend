@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { enrichSimulationPrices, fillMissingSimulationUsd, validSimulationUsd } from "@/lib/simulation-pricing";
+import { enrichSimulationPrices, fillMissingSimulationUsd, labelDustReceives, routeDustTokenAddress, validSimulationUsd } from "@/lib/simulation-pricing";
 
 const row = (address = "0xtoken", dollarValue?: string, rawAmount = "2000000000000000000") =>
   ({ address, rawAmount, decimals: 18, dollarValue });
@@ -189,5 +189,33 @@ describe("fillMissingSimulationUsd", () => {
       output: { address: YSCVX, ...leg },
     });
     expect(usd(out)).toEqual([undefined]);
+  });
+});
+
+describe("dust labelling", () => {
+  const change = (type: string, address: string): {
+    type: string; address: string; rawAmount: string; decimals: number; symbol: string; label?: string;
+  } => ({
+    type, address, rawAmount: "14100000000000000", decimals: 18, symbol: "CRV",
+  });
+  const CRV = "0xD533a949740bb3306d119CC777fa900bA034cd52";
+  const SHARES = "0xC87536F09b250D9cC06F48e7F3B68A1229A18eA1";
+
+  it("labels only the receive of the dust token", () => {
+    const labelled = labelDustReceives([change("receive", CRV), change("receive", SHARES)], CRV);
+    expect(labelled[0].label).toBe("leftover");
+    expect(labelled[1].label).toBeUndefined();
+  });
+
+  it("leaves rows untouched when the route returned no dust", () => {
+    const rows = [change("receive", CRV)];
+    expect(labelDustReceives(rows, undefined)).toBe(rows);
+    expect(labelDustReceives(rows, undefined)[0].label).toBeUndefined();
+  });
+
+  it("finds the leftover step's token", () => {
+    expect(routeDustTokenAddress({ steps: [{ action: "Add Liquidity" }, { action: "Leftover", tokenAddress: CRV }] })).toBe(CRV);
+    expect(routeDustTokenAddress({ steps: [{ action: "Add Liquidity" }] })).toBeUndefined();
+    expect(routeDustTokenAddress(undefined)).toBeUndefined();
   });
 });

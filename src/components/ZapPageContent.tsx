@@ -41,7 +41,7 @@ import { useZapAvailability } from "@/hooks/useZapAvailability";
 import { QUOTE_IDLE_MS } from "@/lib/quote-freshness";
 import { aboveMarketWarning, priceImpactClassName, routeHasSwap } from "@/lib/price-impact";
 import { isSameAmount, sanitizeAmount } from "@/lib/sanitize";
-import { fillMissingSimulationUsd } from "@/lib/simulation-pricing";
+import { fillMissingSimulationUsd, labelDustReceives, routeDustTokenAddress } from "@/lib/simulation-pricing";
 import { getMaxEthAmount } from "@/lib/eth-gas";
 import { readEthUsdPrice } from "@/lib/eth-usd-price";
 import { parseStoredToken } from "@/lib/stored-token";
@@ -1257,10 +1257,13 @@ export function ZapPageContent() {
             gasUsed: simulationResult.gasUsed ?? null,
             errorMessage: simulationResult.errorMessage ?? null,
             tenderlyUrl: simulationResult.tenderlyUrl ?? null,
-            assetChanges: fillMissingSimulationUsd(simulationResult.assetChanges, {
-              input: { address: inputToken.address, amount: Number(quote.inputAmount), usd: quote.inputUsdValue },
-              output: { address: outputToken.address, amount: Number(quote.outputAmountFormatted), usd: quote.outputUsdValue },
-            }),
+            assetChanges: labelDustReceives(
+              fillMissingSimulationUsd(simulationResult.assetChanges, {
+                input: { address: inputToken.address, amount: Number(quote.inputAmount), usd: quote.inputUsdValue },
+                output: { address: outputToken.address, amount: Number(quote.outputAmountFormatted), usd: quote.outputUsdValue },
+              }),
+              routeDustTokenAddress(quote.routeInfo),
+            ),
             simulationUnavailable: simulationResult.simulationUnavailable,
             simulationUnavailableReason: simulationResult.simulationUnavailableReason,
           }}

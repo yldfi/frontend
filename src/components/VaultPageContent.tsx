@@ -27,7 +27,7 @@ import { zapFallbackPlan } from "@/lib/zap-fallback";
 import { ZapFallbackPanel } from "@/components/ZapFallbackPanel";
 import { useZapAvailability } from "@/hooks/useZapAvailability";
 import { isSameAmount, sanitizeAmount } from "@/lib/sanitize";
-import { fillMissingSimulationUsd } from "@/lib/simulation-pricing";
+import { fillMissingSimulationUsd, labelDustReceives, routeDustTokenAddress } from "@/lib/simulation-pricing";
 import { useSettings } from "@/hooks/useSettings";
 import {
   getYldMerklCampaignIds,
@@ -2577,14 +2577,17 @@ export function VaultPageContent({ id }: { id: string }) {
             errorMessage: effectiveSimulationResult.errorMessage ?? null,
             tenderlyUrl: effectiveSimulationResult.tenderlyUrl ?? null,
             assetChanges: zapQuote
-              ? fillMissingSimulationUsd(effectiveSimulationResult.assetChanges as SimulationAssetChange[], {
-                  input: { address: zapQuote.inputToken.address, amount: Number(zapQuote.inputAmount), usd: zapQuote.inputUsdValue },
-                  output: {
-                    address: (zapDirection === "in" ? vault?.address : zapOutputToken?.address) ?? "",
-                    amount: Number(zapQuote.outputAmountFormatted),
-                    usd: zapQuote.outputUsdValue,
-                  },
-                })
+              ? labelDustReceives(
+                  fillMissingSimulationUsd(effectiveSimulationResult.assetChanges as SimulationAssetChange[], {
+                    input: { address: zapQuote.inputToken.address, amount: Number(zapQuote.inputAmount), usd: zapQuote.inputUsdValue },
+                    output: {
+                      address: (zapDirection === "in" ? vault?.address : zapOutputToken?.address) ?? "",
+                      amount: Number(zapQuote.outputAmountFormatted),
+                      usd: zapQuote.outputUsdValue,
+                    },
+                  }),
+                  routeDustTokenAddress(zapQuote.routeInfo),
+                )
               : effectiveSimulationResult.assetChanges as SimulationAssetChange[],
             simulationUnavailable: effectiveSimulationResult.simulationUnavailable,
             simulationUnavailableReason: effectiveSimulationResult.simulationUnavailableReason,

@@ -208,6 +208,8 @@ export interface SimulationAssetChange {
   decimals: number;
   logo?: string;
   dollarValue?: string;
+  /** Optional annotation, e.g. "leftover" for dust returned by a balanced deposit. */
+  label?: string;
 }
 
 export interface SimulationResult {

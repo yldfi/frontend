@@ -171,6 +171,36 @@ describe("RouteDisplay rendering", () => {
     expect(onRetry).toHaveBeenCalledTimes(1);
   });
 
+  it("shows returned dust as its own labelled step", () => {
+    const { container } = render(
+      <RouteDisplay
+        routeInfo={{
+          steps: [
+            {
+              tokenSymbol: "yscvxCRV/CRV",
+              amount: "9,667.7194",
+              action: "Add Liquidity",
+              description: "balanced CRV + yscvxCRV",
+              protocol: "Curve",
+            },
+            {
+              tokenSymbol: "CRV",
+              tokenAddress: "0xd533a949740bb3306d119cc777fa900ba034cd52",
+              amount: "0.0141",
+              action: "Leftover",
+              description: "returned to wallet",
+              protocol: "yld",
+            },
+          ],
+        }}
+      />,
+    );
+
+    expect(container.textContent).toContain("0.0141CRV");
+    expect(container.textContent).toContain("Leftover returned to wallet via yld");
+    expect(screen.getByAltText("CRV").getAttribute("src")).toBe("/tokens/crv.png");
+  });
+
   it("prefers the loading skeleton over the error while a quote is in flight", () => {
     render(<RouteDisplay inputSymbol="CVX" outputSymbol="ysCVX" isLoading errorMessage="No route available right now." />);
 
