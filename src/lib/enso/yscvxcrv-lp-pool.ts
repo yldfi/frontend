@@ -1,6 +1,21 @@
 import { decodeAbiParameters, encodeFunctionData, parseAbi } from "viem";
 import { YSCVXCRV_LP, type YscvxCrvLpTargetConfig } from "@/config/vaults";
-import { batchRpcCalls, stableswapExact } from "@/lib/curve";
+import { batchRpcCalls } from "@/lib/curve";
+import {
+  DEFAULT_LP_GUARD_LIMITS,
+  calcExpectedLpMint as calcCurveLpMint,
+  calcExpectedWithdrawOneCoin as calcCurveWithdrawOneCoin,
+  computeBalancedCurveSplit,
+  curveBidForCoin,
+  curveDepositBidMoveBps,
+  curveDepositDeviationIncreaseBps,
+  curveDepositOvershootIncreaseBps,
+  heavierCoinIndex as heavierCurveCoinIndex,
+  selectBalancedZapInMode,
+  selectBetterExitVenue,
+  type BalancedZapInChoice,
+} from "@yldfi/enso-core/curve-lp";
+import { isMaverickPartialFill, maverickTickLimit } from "@yldfi/enso-core";
 import { rpcWithFallback } from "./api";
 import { CURVE_TRICRV_POOL } from "./bundle-helpers";
 
@@ -48,27 +63,19 @@ export const EXIT_MAVERICK_LEG_GAS = 180_000n;
  * exit price that a single-sided yscvxCRV deposit may cause before the balanced
  * route is forced regardless of gas.
  */
-export const DIRECT_DEPOSIT_MAX_OVERSHOOT_BPS = 200n;
+export const DIRECT_DEPOSIT_MAX_OVERSHOOT_BPS = DEFAULT_LP_GUARD_LIMITS.maxDirectOvershootBps;
 /**
  * When no balanced quote is available at all, a single-sided deposit is refused
  * if it alone would move the pool's yscvxCRV bid by more than this (bps).
  */
-export const DIRECT_DEPOSIT_MAX_UNPRICED_MOVE_BPS = 200n;
+export const DIRECT_DEPOSIT_MAX_UNPRICED_MOVE_BPS = DEFAULT_LP_GUARD_LIMITS.maxUnpricedBidMoveBps;
 /**
  * The price guard may force the balanced route only while it costs at most this
  * much (bps of the single-sided LP), counting the balanced route's extra gas.
  */
-export const GUARD_MAX_LP_SACRIFICE_BPS = 100n;
+export const GUARD_MAX_LP_SACRIFICE_BPS = DEFAULT_LP_GUARD_LIMITS.maxGuardSacrificeBps;
 /** Extra LP (bps) the balanced route must mint to win when live gas pricing is unavailable. */
-export const BALANCED_FALLBACK_MIN_ADVANTAGE_BPS = 10n;
-/**
- * Tick window for Maverick quotes, relative to the pool's active tick region (the kind-15 pool sits near
- * tick 150). A zero limit reverts when selling token A; an unbounded one (INT32 extremes) makes a swap that
- * exhausts the pool's liquidity walk empty ticks until the node gives up (seconds, then provider cooldowns).
- * Within this window a swap larger than the pool's depth returns a partial fill, which the quote rejects.
- */
-const MAVERICK_TICK_LIMIT_SELL_A = 10_000;
-const MAVERICK_TICK_LIMIT_SELL_B = -10_000;
+export const BALANCED_FALLBACK_MIN_ADVANTAGE_BPS = DEFAULT_LP_GUARD_LIMITS.fallbackMinAdvantageBps;
 /** Fractions of the CRV->yscvxCRV sell leg considered for Maverick V2. */
 export const MAVERICK_SPLIT_CANDIDATES = [0, 10, 25, 50, 75, 100] as const;
 
@@ -274,7 +281,7 @@ export async function quoteMaverickCrvToYscvxCrvBatch(
               amount,
               tokenAIn,
               false,
-              tokenAIn ? MAVERICK_TICK_LIMIT_SELL_A : MAVERICK_TICK_LIMIT_SELL_B,
+              maverickTickLimit(tokenAIn),
             ],
           }),
         );
@@ -284,7 +291,7 @@ export async function quoteMaverickCrvToYscvxCrvBatch(
           hex as `0x${string}`,
         );
         // Reject partial fills (Maverick can stop at tick limit and return usedIn < requested).
-        if (usedIn < amount || amountOut <= 0n) {
+        if (isMaverickPartialFill(amount, usedIn, amountOut)) {
           return { out: 0n, gasEstimate: 0n };
         }
         return {
@@ -417,27 +424,8 @@ export function calcBalancedSplit(
   poolBalances: [bigint, bigint],
   yscvxCrvPerCrvScaled: bigint,
 ): BalancedSplit {
-  if (amountIn <= 0n) {
-    throw new Error("Input amount must be positive");
-  }
-  const [bal0, bal1] = poolBalances;
-  if (bal0 <= 0n || bal1 <= 0n || yscvxCrvPerCrvScaled <= 0n) {
-    throw new Error("Pool balances and exchange rate must be positive");
-  }
-
-  const ratioScaled = (bal0 * SCALE) / bal1;
-  const denominator = SCALE + (ratioScaled * yscvxCrvPerCrvScaled) / SCALE;
-  const forYscvxCrv = (amountIn * SCALE) / denominator;
-  const forCrv = amountIn - forYscvxCrv;
-
-  // Collapse sub-0.5% dust legs so we don't pay extra swap gas for negligible value.
-  if (forCrv * 200n < amountIn) {
-    return { forCrv: 0n, forYscvxCrv: amountIn };
-  }
-  if (forYscvxCrv * 200n < amountIn) {
-    return { forCrv: amountIn, forYscvxCrv: 0n };
-  }
-  return { forCrv, forYscvxCrv };
+  const split = computeBalancedCurveSplit(amountIn, poolBalances, yscvxCrvPerCrvScaled, SCALE);
+  return { forCrv: split.forCoin0, forYscvxCrv: split.forCoin1 };
 }
 
 /**
@@ -570,12 +558,7 @@ export function poolYscvxCrvBidInCrv(
   state: YscvxCrvPoolState,
   balances: readonly bigint[] = state.balances,
 ): bigint {
-  return stableswapExact.getDyVariant(
-    { ...toStableLiquidityParams(state), balances: [...balances] },
-    1,
-    0,
-    SCALE,
-  );
+  return curveBidForCoin(toStableLiquidityParams(state), 1, SCALE, balances);
 }
 
 /**
@@ -589,13 +572,7 @@ export function directDepositOvershootIncreaseBps(
   amountIn: bigint,
   referenceBidCrv: bigint,
 ): bigint {
-  if (amountIn <= 0n || referenceBidCrv <= 0n) return 0n;
-  const shortfallBps = (bid: bigint) =>
-    bid >= referenceBidCrv ? 0n : ((referenceBidCrv - bid) * 10_000n) / referenceBidCrv;
-  const before = shortfallBps(poolYscvxCrvBidInCrv(state));
-  const after = stableswapExact.calcAddLiquidityExact(toStableLiquidityParams(state), [0n, amountIn]);
-  const afterBps = shortfallBps(poolYscvxCrvBidInCrv(state, after.balances));
-  return afterBps > before ? afterBps - before : 0n;
+  return curveDepositOvershootIncreaseBps(toStableLiquidityParams(state), 1, amountIn, referenceBidCrv, SCALE);
 }
 
 /**
@@ -609,15 +586,7 @@ export function depositDeviationIncreaseBps(
   amounts: readonly [bigint, bigint],
   referenceBidCrv: bigint,
 ): bigint {
-  if ((amounts[0] <= 0n && amounts[1] <= 0n) || referenceBidCrv <= 0n) return 0n;
-  const deviationBps = (bid: bigint) => {
-    const gap = bid >= referenceBidCrv ? bid - referenceBidCrv : referenceBidCrv - bid;
-    return (gap * 10_000n) / referenceBidCrv;
-  };
-  const before = deviationBps(poolYscvxCrvBidInCrv(state));
-  const after = stableswapExact.calcAddLiquidityExact(toStableLiquidityParams(state), [...amounts]);
-  const afterBps = deviationBps(poolYscvxCrvBidInCrv(state, after.balances));
-  return afterBps > before ? afterBps - before : 0n;
+  return curveDepositDeviationIncreaseBps(toStableLiquidityParams(state), amounts, 1, referenceBidCrv, SCALE);
 }
 
 /**
@@ -626,23 +595,14 @@ export function depositDeviationIncreaseBps(
  * single-sided deposit when no balanced route can be quoted.
  */
 export function directDepositBidMoveBps(state: YscvxCrvPoolState, amountIn: bigint): bigint {
-  if (amountIn <= 0n) return 0n;
-  const before = poolYscvxCrvBidInCrv(state);
-  if (before <= 0n) return 0n;
-  const after = stableswapExact.calcAddLiquidityExact(toStableLiquidityParams(state), [0n, amountIn]);
-  const afterBid = poolYscvxCrvBidInCrv(state, after.balances);
-  return afterBid >= before ? 0n : ((before - afterBid) * 10_000n) / before;
+  return curveDepositBidMoveBps(toStableLiquidityParams(state), 1, amountIn, SCALE);
 }
 
-export interface ZapInModeChoice {
-  useBalanced: boolean;
-  reason:
-    | "no-balanced-option"
-    | "price-guard"
-    | "guard-too-costly"
-    | "gas-unavailable"
-    | "net-of-gas";
-}
+/**
+ * Choice between the single-sided and balanced deposit. The policy lives in
+ * enso-core's `selectBalancedZapInMode`; the name here is kept for existing call sites.
+ */
+export type ZapInModeChoice = BalancedZapInChoice;
 
 /**
  * Chooses between a single-sided yscvxCRV deposit and a balanced deposit.
@@ -664,33 +624,14 @@ export function selectYscvxCrvZapInMode(params: {
   gasCostPerUnitYscvxCrv: bigint | null;
   directOvershootIncreaseBps: bigint | null;
 }): ZapInModeChoice {
-  const { amountIn, directLp, balancedLp, balancedExtraGas, gasCostPerUnitYscvxCrv } = params;
-  if (balancedLp <= 0n || amountIn <= 0n) {
-    return { useBalanced: false, reason: "no-balanced-option" };
-  }
-  const gasKnown = gasCostPerUnitYscvxCrv !== null && gasCostPerUnitYscvxCrv > 0n;
-  const extraGasLp = gasKnown
-    ? (balancedExtraGas * gasCostPerUnitYscvxCrv * directLp) / amountIn
-    : 0n;
-  if (
-    params.directOvershootIncreaseBps !== null &&
-    params.directOvershootIncreaseBps > DIRECT_DEPOSIT_MAX_OVERSHOOT_BPS
-  ) {
-    // The guard must not cost the depositor more than a small sacrifice, counting the
-    // balanced route's extra gas (in LP) when gas pricing is known.
-    const floor = (directLp * (10_000n - GUARD_MAX_LP_SACRIFICE_BPS)) / 10_000n;
-    return balancedLp - extraGasLp >= floor
-      ? { useBalanced: true, reason: "price-guard" }
-      : { useBalanced: false, reason: "guard-too-costly" };
-  }
-  if (!gasKnown) {
-    return {
-      useBalanced:
-        balancedLp * 10_000n > directLp * (10_000n + BALANCED_FALLBACK_MIN_ADVANTAGE_BPS),
-      reason: "gas-unavailable",
-    };
-  }
-  return { useBalanced: balancedLp > directLp + extraGasLp, reason: "net-of-gas" };
+  return selectBalancedZapInMode({
+    amountIn: params.amountIn,
+    directLp: params.directLp,
+    balancedLp: params.balancedLp,
+    balancedExtraGas: params.balancedExtraGas,
+    unitGasCostInInput: params.gasCostPerUnitYscvxCrv,
+    directOvershootIncreaseBps: params.directOvershootIncreaseBps,
+  });
 }
 
 /**
@@ -704,16 +645,12 @@ export function selectYscvxCrvExitVenue(params: {
   curveOut: bigint;
   crvPerGasUnit: bigint | null;
 }): "maverick" | "curve" | null {
-  const { maverickOut, curveOut, crvPerGasUnit } = params;
-  if (maverickOut <= 0n && curveOut <= 0n) return null;
-  if (maverickOut <= 0n) return "curve";
-  if (curveOut <= 0n) return "maverick";
-  if (crvPerGasUnit === null || crvPerGasUnit <= 0n) {
-    return maverickOut > curveOut ? "maverick" : "curve";
-  }
-  const maverickNet = maverickOut - EXIT_MAVERICK_LEG_GAS * crvPerGasUnit;
-  const curveNet = curveOut - EXIT_REDEEM_CURVE_LEG_GAS * crvPerGasUnit;
-  return maverickNet > curveNet ? "maverick" : "curve";
+  const venue = selectBetterExitVenue({
+    first: { out: params.maverickOut, gasUnits: EXIT_MAVERICK_LEG_GAS },
+    second: { out: params.curveOut, gasUnits: EXIT_REDEEM_CURVE_LEG_GAS },
+    unitGasCost: params.crvPerGasUnit,
+  });
+  return venue === "first" ? "maverick" : venue === "second" ? "curve" : null;
 }
 
 /** Exact LP minted by Curve yscvxCRV/CRV add_liquidity([crvAmount, ysAmount]). */
@@ -722,11 +659,7 @@ export function calcExpectedLpMint(
   crvAmount: bigint,
   ysAmount: bigint,
 ): bigint {
-  if (crvAmount <= 0n && ysAmount <= 0n) return 0n;
-  return stableswapExact.calcAddLiquidityExact(
-    toStableLiquidityParams(state),
-    [crvAmount, ysAmount],
-  ).lpAmount;
+  return calcCurveLpMint(toStableLiquidityParams(state), [crvAmount, ysAmount]);
 }
 
 /** Exact coin output of Curve yscvxCRV/CRV remove_liquidity_one_coin(lpAmount, coinIndex). */
@@ -735,20 +668,12 @@ export function calcExpectedWithdrawOneCoin(
   lpAmount: bigint,
   coinIndex: 0 | 1,
 ): bigint {
-  if (lpAmount <= 0n) return 0n;
-  const [dy] = stableswapExact.calcWithdrawOneCoinExact(
-    toStableLiquidityParams(state),
-    lpAmount,
-    coinIndex,
-  );
-  return dy;
+  return calcCurveWithdrawOneCoin(toStableLiquidityParams(state), lpAmount, coinIndex);
 }
 
 /** Index of the heavier coin in rate-adjusted pool units (1 = yscvxCRV today at ~96.2%). */
 export function heavierCoinIndex(state: YscvxCrvPoolState): 0 | 1 {
-  const xp0 = (state.balances[0] * state.rates[0]) / SCALE;
-  const xp1 = (state.balances[1] * state.rates[1]) / SCALE;
-  return xp0 > xp1 ? 0 : 1;
+  return heavierCurveCoinIndex(toStableLiquidityParams(state));
 }
 
 /**
