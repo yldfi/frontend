@@ -176,9 +176,26 @@ export function labelDustReceives<T extends { type: string; address: string; lab
   );
 }
 
-/** Token address of the route's returned leftover, when the builder emitted one. */
+/**
+ * Token address of the scarce side the balanced deposit can return as leftover.
+ * Uses the explicit Leftover step when the quote estimated dust, and otherwise falls
+ * back to the smaller leg of a balanced add_liquidity — execution can leave dust even
+ * when the quote said zero (a rate move between build and execution).
+ */
 export function routeDustTokenAddress(
-  routeInfo: { steps?: { action?: string; tokenAddress?: string }[] } | undefined,
+  routeInfo: {
+    steps?: {
+      action?: string;
+      tokenAddress?: string;
+      legs?: { tokenAddress?: string; shareBps?: number }[];
+    }[];
+  } | undefined,
 ): string | undefined {
-  return routeInfo?.steps?.find((step) => step.action === "Leftover")?.tokenAddress;
+  const steps = routeInfo?.steps ?? [];
+  const leftover = steps.find((step) => step.action === "Leftover")?.tokenAddress;
+  if (leftover) return leftover;
+  const balanced = steps.find((step) => step.action === "Add Liquidity" && (step.legs?.length ?? 0) > 1);
+  const legs = balanced?.legs ?? [];
+  if (legs.length < 2) return undefined;
+  return legs.reduce((a, b) => ((a.shareBps ?? 0) <= (b.shareBps ?? 0) ? a : b)).tokenAddress;
 }
