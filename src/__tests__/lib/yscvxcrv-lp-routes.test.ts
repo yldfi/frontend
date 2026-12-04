@@ -306,6 +306,13 @@ describe("yscvxCRV/CRV LP Option B bundle builders", () => {
         route: [],
       }),
     );
+    mocks.fetchRestrictedDynamicInputEstimate.mockImplementation(
+      async ({ amountIn }: { amountIn: string }) => ({
+        amountOut: ((BigInt(amountIn) * 418_200000000000000n) / SCALE).toString(),
+        priceImpact: 0.2,
+        route: [],
+      }),
+    );
     mocks.fetchBundle.mockImplementation(
       async ({ actions }: { actions: EnsoBundleAction[] }) => makeBundleResponse(actions),
     );

@@ -8,7 +8,7 @@ vi.mock("@/lib/enso/api", () => ({
   fetchRestrictedDynamicInputEstimate: mocks.fetchRestrictedDynamicInputEstimate,
 }));
 
-import { quoteRestrictedFinalLeg } from "@/lib/enso/bundle-helpers";
+import { QuoteBelowFloorError, quoteRestrictedFinalLeg } from "@/lib/enso/bundle-helpers";
 
 const base = {
   fromAddress: "0x1111111111111111111111111111111111111111",
@@ -40,6 +40,17 @@ describe("quoteRestrictedFinalLeg", () => {
   it("falls back the same way when the restricted quote is zero", async () => {
     mocks.fetchRestrictedDynamicInputEstimate.mockResolvedValue({ amountOut: "0" });
     expect(await quoteRestrictedFinalLeg({ ...base, unrestrictedEstimate: "100000000", slippage: "50" })).toBe("95000000");
+  });
+
+  it("refuses a quote under the route floor instead of building a certain revert", async () => {
+    // floor tolerance is max(5%, slippage + 1%): at the default that is 5%, so 94M cannot pass the floor
+    mocks.fetchRestrictedDynamicInputEstimate.mockResolvedValue({ amountOut: "94000000" });
+    await expect(
+      quoteRestrictedFinalLeg({ ...base, unrestrictedEstimate: "100000000" }),
+    ).rejects.toBeInstanceOf(QuoteBelowFloorError);
+    // exactly on the floor is allowed: the minimum is floor >= floor
+    mocks.fetchRestrictedDynamicInputEstimate.mockResolvedValue({ amountOut: "95000000" });
+    expect(await quoteRestrictedFinalLeg({ ...base, unrestrictedEstimate: "100000000" })).toBe("95000000");
   });
 
   it("reports nothing when there is no unrestricted estimate", async () => {

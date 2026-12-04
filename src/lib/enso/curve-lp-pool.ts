@@ -1,5 +1,10 @@
 import { decodeAbiParameters, encodeFunctionData, parseAbi } from "viem";
-import { computeCurveLpNavUsd } from "@yldfi/enso-core/curve-lp";
+import {
+  computeBalancedCurveSplit,
+  computeCurveLpNavUsd,
+  curveBidForCoin as coreCurveBidForCoin,
+  curveDepositDeviationIncreaseBps as coreCurveDepositDeviationIncreaseBps,
+} from "@yldfi/enso-core/curve-lp";
 import { batchRpcCalls, stableswapExact } from "@/lib/curve";
 import { rpcWithFallback } from "./api";
 import type { CurvePoolVariant, VerifiedCurveLpTarget } from "./curve-lp-registry";
@@ -189,7 +194,7 @@ export function curveBidForCoin(
   dxUnit: bigint,
   balances: readonly bigint[] = model.params.balances,
 ): bigint {
-  return stableswapExact.getDyVariant({ ...model.params, balances: [...balances] }, i, i === 0 ? 1 : 0, dxUnit);
+  return coreCurveBidForCoin(model.params, i, dxUnit, balances);
 }
 
 /**
@@ -204,15 +209,7 @@ export function curveDepositDeviationIncreaseBps(
   dxUnit: bigint,
   referenceBid: bigint,
 ): bigint {
-  if ((amounts[0] <= 0n && amounts[1] <= 0n) || referenceBid <= 0n || dxUnit <= 0n) return 0n;
-  const deviationBps = (bid: bigint) => {
-    const gap = bid >= referenceBid ? bid - referenceBid : referenceBid - bid;
-    return (gap * 10_000n) / referenceBid;
-  };
-  const before = deviationBps(curveBidForCoin(model, i, dxUnit));
-  const after = stableswapExact.calcAddLiquidityExact(model.params, [...amounts]);
-  const afterBps = deviationBps(curveBidForCoin(model, i, dxUnit, after.balances));
-  return afterBps > before ? afterBps - before : 0n;
+  return coreCurveDepositDeviationIncreaseBps(model.params, amounts, i, referenceBid, dxUnit);
 }
 
 /**
@@ -310,27 +307,8 @@ export function calcGenericBalancedSplit(
   poolBalances: [bigint, bigint],
   coin1PerCoin0Scaled: bigint,
 ): GenericBalancedSplit {
-  if (amountIn <= 0n) {
-    throw new Error("Input amount must be positive");
-  }
-  const [bal0, bal1] = poolBalances;
-  if (bal0 <= 0n || bal1 <= 0n || coin1PerCoin0Scaled <= 0n) {
-    throw new Error("Pool balances and exchange rate must be positive");
-  }
-
-  const ratioScaled = (bal0 * CURVE_SCALE) / bal1;
-  const denominator = CURVE_SCALE + (ratioScaled * coin1PerCoin0Scaled) / CURVE_SCALE;
-  const forCoin1 = (amountIn * CURVE_SCALE) / denominator;
-  const forCoin0 = amountIn - forCoin1;
-
-  // Collapse sub-0.5% dust legs so we don't pay extra swap gas for negligible value.
-  if (forCoin0 * 200n < amountIn) {
-    return { forCoin0: 0n, forCoin1: amountIn };
-  }
-  if (forCoin1 * 200n < amountIn) {
-    return { forCoin0: amountIn, forCoin1: 0n };
-  }
-  return { forCoin0, forCoin1 };
+  const split = computeBalancedCurveSplit(amountIn, poolBalances, coin1PerCoin0Scaled, CURVE_SCALE);
+  return { forCoin0: split.forCoin0, forCoin1: split.forCoin1 };
 }
 
 /** Index of the heavier coin in rate-adjusted pool units. */

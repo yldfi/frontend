@@ -104,6 +104,8 @@ export async function quoteRestrictedFinalLeg(params: {
 }): Promise<string> {
   const unrestricted = BigInt(params.unrestrictedEstimate);
   if (unrestricted <= 0n) return "0";
+  const tolerance = dynamicRouteFloorToleranceBps(params.slippage);
+  const floor = (unrestricted * (10_000n - tolerance)) / 10_000n;
   try {
     const quote = await fetchRestrictedDynamicInputEstimate({
       fromAddress: params.fromAddress,
@@ -113,12 +115,39 @@ export async function quoteRestrictedFinalLeg(params: {
       slippage: params.slippage ?? "100",
     });
     const restricted = BigInt(quote.amountOut);
-    if (restricted > 0n) return (restricted < unrestricted ? restricted : unrestricted).toString();
-  } catch {
+    if (restricted > 0n) {
+      const reported = restricted < unrestricted ? restricted : unrestricted;
+      // The route's own minimum is the floor below. A restricted quote under it means the bundle is
+      // certain to revert on-chain, so fail the build and let the caller re-quote instead of asking
+      // the user to pay gas for a transaction that cannot succeed.
+      if (reported < floor) {
+        throw new QuoteBelowFloorError(reported, floor, tolerance);
+      }
+      return reported.toString();
+    }
+  } catch (error) {
+    if (error instanceof QuoteBelowFloorError) throw error;
     // fall through to the discounted estimate
   }
-  const tolerance = dynamicRouteFloorToleranceBps(params.slippage);
-  return ((unrestricted * (10_000n - tolerance)) / 10_000n).toString();
+  return floor.toString();
+}
+
+/**
+ * The restricted-aggregator quote for the leg landed more than the route floor's tolerance below the
+ * standalone estimate, so the reported output would sit under the enforced minimum and the bundle
+ * would revert. Thrown instead of building that route.
+ */
+export class QuoteBelowFloorError extends Error {
+  constructor(
+    public readonly reported: bigint,
+    public readonly floor: bigint,
+    public readonly toleranceBps: bigint,
+  ) {
+    super(
+      `The restricted quote (${reported}) is below the route floor (${floor}, ${toleranceBps} bps under the estimate); re-quote`,
+    );
+    this.name = "QuoteBelowFloorError";
+  }
 }
 
 export function appendDynamicRouteFloor(

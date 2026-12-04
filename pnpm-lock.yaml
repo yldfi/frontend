@@ -64,8 +64,8 @@ importers:
         specifier: 1.9.0
         version: 1.9.0
       '@yldfi/enso-core':
-        specifier: 0.1.0
-        version: 0.1.0(viem@2.58.6(bufferutil@4.0.9)(typescript@6.0.3)(utf-8-validate@5.0.10)(zod@4.6.7))
+        specifier: 0.1.2
+        version: 0.1.2(viem@2.58.6(bufferutil@4.0.9)(typescript@6.0.3)(utf-8-validate@5.0.10)(zod@4.6.7))
       clsx:
         specifier: 2.1.1
         version: 2.1.1
@@ -2480,8 +2480,8 @@ packages:
   '@yldfi/curve-amm-math@1.9.0':
     resolution: {integrity: sha512-nyMYZcPXreBUSw0tCYAASLUzjFTJNOMWPC+u62Ua7NI+2gcsgMUd2/mPlJcILFnpJt6qGNiB7SpxH/oR4hBXiQ==}
 
-  '@yldfi/enso-core@0.1.0':
-    resolution: {integrity: sha512-B9GTO+8/bip30+C7evg8haJG5nw2D5zOBudro5y4Muka+G+P5cHPH2LhhyYtIOhaKsFJhbL1/PEC8/Be991QQg==}
+  '@yldfi/enso-core@0.1.2':
+    resolution: {integrity: sha512-7ub9dAEgEi7ijiv9PfsGNvxqRoH5YLP5hUz9PXFHTgI0EbwL0uAY6ib0b+S4LkZTCcVl3UfbAPKIuMEpzT9AFw==}
     peerDependencies:
       viem: ^2.0.0
 
@@ -9262,8 +9262,9 @@ snapshots:
 
   '@yldfi/curve-amm-math@1.9.0': {}
 
-  '@yldfi/enso-core@0.1.0(viem@2.58.6(bufferutil@4.0.9)(typescript@6.0.3)(utf-8-validate@5.0.10)(zod@4.6.7))':
+  '@yldfi/enso-core@0.1.2(viem@2.58.6(bufferutil@4.0.9)(typescript@6.0.3)(utf-8-validate@5.0.10)(zod@4.6.7))':
     dependencies:
+      '@yldfi/curve-amm-math': 1.9.0
       viem: 2.58.6(bufferutil@4.0.9)(typescript@6.0.3)(utf-8-validate@5.0.10)(zod@4.6.7)
 
   abitype@1.0.6(typescript@6.0.3)(zod@3.25.76):
