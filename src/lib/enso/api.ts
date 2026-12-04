@@ -1,3 +1,4 @@
+import { fetchSameOrigin } from "@/lib/api-region-guard";
 import { fetchPricesInBatches } from "@/lib/enso-price-batches";
 import { redactRpcUrl } from "@/lib/rpc-redact";
 import { safeLogData, upstreamErrorBody } from "@/lib/safe-log";
@@ -87,7 +88,7 @@ export async function getDynamicInputAggregatorPolicy(): Promise<DynamicInputAgg
  */
 export async function fetchEnsoTokenList(): Promise<EnsoToken[]> {
   if (typeof window !== "undefined") {
-    const res = await fetch("/api/enso/tokens", {
+    const res = await fetchSameOrigin("/api/enso/tokens", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ type: "base", includeMetadata: true }),
@@ -143,7 +144,7 @@ export interface EnsoWalletBalance {
 
 export async function fetchWalletBalances(walletAddress: string): Promise<EnsoWalletBalance[]> {
   if (typeof window !== "undefined") {
-    const res = await fetch("/api/enso/balances", {
+    const res = await fetchSameOrigin("/api/enso/balances", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ eoaAddress: walletAddress }),
@@ -222,7 +223,7 @@ export async function fetchTokenPrices(addresses: string[]): Promise<EnsoTokenPr
 
 async function fetchTokenPricesUncached(addresses: string[]): Promise<EnsoTokenPrice[]> {
   if (typeof window !== "undefined") {
-    const res = await fetch("/api/enso/prices", {
+    const res = await fetchSameOrigin("/api/enso/prices", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ addresses }),
@@ -401,7 +402,7 @@ export interface EnsoQuoteRequest {
 export async function fetchQuote(params: EnsoQuoteRequest): Promise<EnsoQuoteResponse> {
   try {
     if (typeof window !== "undefined") {
-      const res = await fetch("/api/enso/quote", {
+      const res = await fetchSameOrigin("/api/enso/quote", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({

@@ -1,3 +1,4 @@
+import { fetchSameOrigin } from "@/lib/api-region-guard";
 import {
   getExternalVaultConfig,
   getVaultByAddress,
@@ -1527,7 +1528,7 @@ export function shouldUsePlainTokenSwapIntent(params: {
 export async function fetchEnsoIntent<T extends EnsoIntentResponse>(
   request: EnsoIntentRequest
 ): Promise<T> {
-  const res = await fetch("/api/enso/intent", {
+  const res = await fetchSameOrigin("/api/enso/intent", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(request),
