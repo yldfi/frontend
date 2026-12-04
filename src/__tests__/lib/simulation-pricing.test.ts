@@ -218,4 +218,17 @@ describe("dust labelling", () => {
     expect(routeDustTokenAddress({ steps: [{ action: "Add Liquidity" }] })).toBeUndefined();
     expect(routeDustTokenAddress(undefined)).toBeUndefined();
   });
+
+  it("falls back to the scarce leg when the quote estimated no dust", () => {
+    const routeInfo = {
+      steps: [{
+        action: "Add Liquidity",
+        legs: [
+          { tokenAddress: SHARES, shareBps: 9620 },
+          { tokenAddress: CRV, shareBps: 380 },
+        ],
+      }],
+    };
+    expect(routeDustTokenAddress(routeInfo)).toBe(CRV);
+  });
 });
