@@ -7,6 +7,7 @@ import {
   YSCVXCRV_LP,
 } from "@/config/vaults";
 import { CRVUSD_ADDRESS, WETH_ADDRESS } from "@/config/addresses";
+import { fetchSameOrigin } from "@/lib/api-region-guard";
 import { LEGACY_MORPHO, MORPHO_TOKEN } from "@/lib/enso-addresses";
 import { rpcWithFallback } from "./api";
 import { ETH_ADDRESS, isNativeETH } from "./constants";
@@ -810,7 +811,7 @@ export async function fetchVerifiedCurveLpTarget(
 
   const pending = (async (): Promise<VerifiedCurveLpTarget | null> => {
     try {
-      const res = await fetch("/api/enso/curve-lp", {
+      const res = await fetchSameOrigin("/api/enso/curve-lp", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ address }),

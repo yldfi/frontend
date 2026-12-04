@@ -592,6 +592,21 @@ describe("yscvxCRV/CRV LP Option B bundle builders", () => {
         (a) => a.args.address === YSCVXCRV_LP.CURVE_CVXCRV_POOL && a.args.method === "exchange",
       ),
     ).toBe(true);
+
+    // The balanced add_liquidity step carries the per-coin deposit breakdown for the UI.
+    const addStep = res.routeInfo.steps.find((s) => s.action === "Add Liquidity")!;
+    expect(addStep).toBeDefined();
+    expect(addStep.legs).toHaveLength(2);
+    expect(addStep.legs!.map((leg) => leg.tokenAddress?.toLowerCase())).toEqual([
+      YSCVXCRV_LP.CRV.toLowerCase(),
+      YSCVXCRV_LP.YSCVXCRV.toLowerCase(),
+    ]);
+    const [crvLeg, ysLeg] = addStep.legs!;
+    expect(BigInt(crvLeg.rawAmount!)).toBeGreaterThan(0n);
+    expect(BigInt(ysLeg.rawAmount!)).toBeGreaterThan(0n);
+    expect(crvLeg.shareBps! + ysLeg.shareBps!).toBe(10_000);
+    // CRV is the scarce side of this pool, so it is a small share of the deposit.
+    expect(crvLeg.shareBps!).toBeLessThan(1_000);
   });
 
   it("refines large yscvxCRV balanced split under nonlinear Curve slippage so CRV matches exact pool ratio", async () => {

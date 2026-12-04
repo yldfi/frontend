@@ -335,10 +335,18 @@ export function pushCvxToPxCvxSwapActions(
   );
 }
 
-type RouteTraceStep = Omit<RouteStep, "amount" | "tokenSymbol"> & {
+export type RouteTraceLeg = {
+  tokenAddress: string;
+  tokenSymbol?: string;
+  amount: bigint | string;
+  shareBps?: number;
+};
+
+type RouteTraceStep = Omit<RouteStep, "amount" | "tokenSymbol" | "legs"> & {
   tokenAddress: string;
   tokenSymbol?: string;
   amount?: bigint | string;
+  legs?: RouteTraceLeg[];
 };
 
 
@@ -381,6 +389,13 @@ export function createRouteStep(step: RouteTraceStep): RouteStep {
     bonusAmount: step.bonusAmount,
     bonusSymbol: step.bonusSymbol,
     slippage: step.slippage,
+    legs: step.legs?.map((leg) => ({
+      tokenSymbol: leg.tokenSymbol ?? getTokenSymbol(leg.tokenAddress),
+      tokenAddress: leg.tokenAddress,
+      amount: formatRouteAmount(leg.amount, leg.tokenAddress),
+      rawAmount: typeof leg.amount === "bigint" ? leg.amount.toString() : leg.amount,
+      shareBps: leg.shareBps,
+    })),
   };
 }
 
