@@ -336,6 +336,38 @@ function balancedDepositLegs(
 }
 
 /**
+ * Adds the scarce-side dust the on-chain cap leaves in the executor as a route
+ * step, so the display shows it being returned instead of losing it silently.
+ */
+function pushLeftoverStep(
+  steps: RouteStep[],
+  poolState: YscvxCrvPoolState,
+  crvAmount: bigint,
+  ysAmount: bigint,
+): void {
+  const [depCrv, depYs] = capBalancedDepositAmounts(poolState, crvAmount, ysAmount);
+  const dustCrv = crvAmount - depCrv;
+  const dustYs = ysAmount - depYs;
+  if (dustCrv > 0n) {
+    steps.push(createRouteStep({
+      tokenAddress: YSCVXCRV_LP.CRV,
+      amount: dustCrv,
+      action: "Leftover",
+      description: "returned to wallet",
+      protocol: "yld",
+    }));
+  } else if (dustYs > 0n) {
+    steps.push(createRouteStep({
+      tokenAddress: YSCVXCRV_LP.YSCVXCRV,
+      amount: dustYs,
+      action: "Leftover",
+      description: "returned to wallet",
+      protocol: "yld",
+    }));
+  }
+}
+
+/**
  * A quote read failing must not silently turn a large deposit into the worse
  * single-sided route. When the balanced route could not be priced, refuse a
  * single-sided yscvxCRV deposit that alone would move the pool's own yscvxCRV bid
@@ -765,6 +797,7 @@ export async function fetchYscvxCrvLpZapInRoute(params: {
           ),
         }),
       );
+      pushLeftoverStep(steps, poolState, balCrvOut, balForYscvxCrv);
       appendWrapLpToTarget(actions, target, ref(addIdx), params.fromAddress);
     }
   } else if (isCvxCrvInput) {
@@ -948,6 +981,7 @@ export async function fetchYscvxCrvLpZapInRoute(params: {
           legs: balancedDepositLegs(poolState, ...capBalancedDepositAmounts(poolState, balCrvOut, ysOut)),
         }),
       );
+      pushLeftoverStep(steps, poolState, balCrvOut, ysOut);
       appendWrapLpToTarget(actions, target, ref(addIdx), params.fromAddress);
     }
   } else if (isCrvInput) {
@@ -1182,6 +1216,7 @@ export async function fetchYscvxCrvLpZapInRoute(params: {
           legs: crvKeep > 0n ? balancedDepositLegs(poolState, effCrv, effYs) : undefined,
         }),
       );
+      if (crvKeep > 0n) pushLeftoverStep(steps, poolState, crvKeep, totalYsExpected);
       appendWrapLpToTarget(actions, target, ref(addIdx), params.fromAddress);
     }
   } else {
@@ -1332,6 +1367,7 @@ export async function fetchYscvxCrvLpZapInRoute(params: {
             : undefined,
       }),
     );
+    if (forCrv > 0n && forYscvxCrv > 0n) pushLeftoverStep(steps, poolState, crvLegOut, ysLegOut);
     appendWrapLpToTarget(actions, target, ref(addIdx), params.fromAddress);
   }
 

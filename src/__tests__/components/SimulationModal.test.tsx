@@ -58,6 +58,39 @@ describe("SimulationModal", () => {
     expect(screen.queryByText("Price Impact")).toBeNull();
     expect(screen.queryByText("-3.08%")).toBeNull();
   });
+
+  it("renders the leftover label on a dust receive", () => {
+    const dust: SimulationAssetChange[] = [
+      ...assetChanges,
+      {
+        type: "receive",
+        symbol: "CRV",
+        amount: "0.0141",
+        rawAmount: "14100000000000000",
+        address: "0xD533a949740bb3306d119CC777fa900bA034cd52",
+        decimals: 18,
+        dollarValue: "0.002",
+        label: "leftover",
+      },
+    ];
+    render(
+      <SimulationModal
+        isOpen
+        onClose={vi.fn()}
+        onConfirm={vi.fn()}
+        simulationResult={{
+          success: true,
+          gasUsed: 790430,
+          errorMessage: null,
+          tenderlyUrl: null,
+          assetChanges: dust,
+        }}
+      />,
+    );
+
+    expect(screen.getByText("leftover")).toBeTruthy();
+    expect(screen.getByText(/0\.0141 CRV/)).toBeTruthy();
+  });
 });
 
 describe("simulation dollar value visibility", () => {

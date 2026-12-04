@@ -158,3 +158,27 @@ export function fillMissingSimulationUsd<T extends { type: string; address: stri
     return dollarValue === undefined ? change : { ...change, dollarValue: dollarValue.toString() };
   });
 }
+
+/**
+ * Marks the small receive that the balanced-deposit cap sends back to the wallet, so
+ * the simulation can label it as dust rather than as an unexplained transfer.
+ */
+export function labelDustReceives<T extends { type: string; address: string; label?: string }>(
+  changes: T[],
+  dustTokenAddress: string | undefined,
+): T[] {
+  if (!dustTokenAddress) return changes;
+  const dust = dustTokenAddress.toLowerCase();
+  return changes.map((change) =>
+    change.type === "receive" && change.address.toLowerCase() === dust
+      ? { ...change, label: "leftover" }
+      : change,
+  );
+}
+
+/** Token address of the route's returned leftover, when the builder emitted one. */
+export function routeDustTokenAddress(
+  routeInfo: { steps?: { action?: string; tokenAddress?: string }[] } | undefined,
+): string | undefined {
+  return routeInfo?.steps?.find((step) => step.action === "Leftover")?.tokenAddress;
+}

@@ -65,6 +65,11 @@ function AssetChangeRow({ change }: { change: SimulationAssetChange }) {
       <span className="mono text-sm flex-1">
         {Number(change.amount).toLocaleString(undefined, { maximumFractionDigits: 6 })} {change.symbol}
       </span>
+      {change.label && (
+        <span className="shrink-0 rounded border border-[var(--border)] px-1 py-0.5 text-[10px] uppercase tracking-wide text-[var(--muted-foreground)]">
+          {change.label}
+        </span>
+      )}
       {dollarValue !== undefined && (
         <span className="text-sm text-[var(--muted-foreground)]">
           ~${dollarValue < 0.01 ? "<0.01" : dollarValue.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
