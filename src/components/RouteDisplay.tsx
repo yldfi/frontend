@@ -791,6 +791,24 @@ export function RouteDisplay({ routeInfo, inputSymbol, outputSymbol, inputAmount
             </div>
           </div>
         )}
+        {errorMessage && (
+          <div className="flex gap-2.5 pt-2">
+            <div className="w-2 flex-shrink-0" />
+            <div className="text-xs">
+              <span className="text-[var(--warning)]">Quote failed — showing the last route.</span>
+              <span className="text-[var(--muted-foreground)]"> {errorMessage}</span>
+              {onRetry && (
+                <button
+                  type="button"
+                  onClick={onRetry}
+                  className="ml-1 font-medium text-[var(--foreground)] hover:text-[var(--accent)] transition-colors"
+                >
+                  Retry
+                </button>
+              )}
+            </div>
+          </div>
+        )}
       </div>
     );
   }
