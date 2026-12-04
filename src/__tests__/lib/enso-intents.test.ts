@@ -17,6 +17,7 @@ import {
   isStandardYldVaultIntentVault,
   protectEnsoIntentResponse,
   shouldUsePlainTokenSwapIntent,
+  type EnsoIntentResponse,
 } from "@/lib/enso-intents";
 import { LLAMA_AIRFORCE, TOKENS, VAULT_ADDRESSES, YSCVXCRV_LP } from "@/config/vaults";
 import type { EnsoRouteResponse } from "@/types/enso";
@@ -800,6 +801,49 @@ describe("Enso intent response protection", () => {
     });
     expect(protectedResponse.minAmountOut).toBe("990000");
     expect(() => assertProtectedEnsoIntentResponse(swapRequest, protectedResponse)).not.toThrow();
+  });
+
+  it("follows the requested slippage for a bundle whose compiled minimum is Enso's default", () => {
+    // /shortcuts/bundle takes no slippage parameter, so Enso pins minAmountsOut at its own
+    // default (50 bps). A 2.5% request must not be held to that tighter floor.
+    const bundleRequest = {
+      intent: "curveLpZapIn" as const,
+      fromAddress: USER,
+      receiver: USER,
+      inputToken: TOKENS.CRV,
+      outputToken: "0xD4467fBCBd3511112D2FD1af667E745D4987C8eb",
+      amountIn: ONE_ETHER,
+      slippage: "250",
+    };
+    const bundleResponse = {
+      tx: {
+        to: ENSO_ROUTER_V2,
+        data: makeRouteSingle(TOKENS.CRV, ONE_ETHER),
+        value: "0",
+        from: USER,
+      },
+      gas: "100000",
+      amountsOut: { [bundleRequest.outputToken]: "1000000" },
+      minAmountsOut: { [bundleRequest.outputToken]: "995000" },
+      route: [],
+    } as unknown as EnsoIntentResponse;
+
+    const protectedResponse = protectEnsoIntentResponse(bundleRequest, bundleResponse);
+    const protectedMinimums =
+      "minAmountsOut" in protectedResponse ? protectedResponse.minAmountsOut : undefined;
+    expect(protectedMinimums?.[bundleRequest.outputToken.toLowerCase()]).toBe("975000");
+    expect(() => assertProtectedEnsoIntentResponse(bundleRequest, protectedResponse)).not.toThrow();
+
+    const decoded = decodeFunctionData({
+      abi: ENSO_ROUTER_ENTRYPOINT_ABI,
+      data: protectedResponse.tx.data as `0x${string}`,
+    });
+    if (decoded.functionName !== "safeRouteSingle") throw new Error("unexpected selector");
+    const [, tokenOut] = decoded.args;
+    expect(decodeAbiParameters(TOKEN_AMOUNT_PARAMETERS, tokenOut.data)).toEqual([
+      bundleRequest.outputToken,
+      975000n,
+    ]);
   });
 
   it("rejects an Enso response that pulls a different token or amount", () => {

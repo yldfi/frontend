@@ -1117,9 +1117,18 @@ function getMinimumOutputAmount(
     * (BPS_DENOMINATOR - BigInt(request.slippage ?? DEFAULT_SLIPPAGE_BPS))
     / BPS_DENOMINATOR;
   const quotedMinimumValue = quotedMinimum === undefined ? 0n : BigInt(quotedMinimum);
-  const minimum = quotedMinimumValue > configuredMinimum
-    ? quotedMinimumValue
-    : configuredMinimum;
+  // Enso's bundle compile takes no slippage parameter (the /shortcuts/bundle endpoint has none),
+  // so its per-token minimum is fixed at Enso's own default — 50 bps as observed. Taking the max
+  // of that and the request would make safeRouteSingle revert before the bundle's own mins
+  // (which use the requested slippage) whenever the caller asks for more than that default.
+  // Route intents are different: Enso applies the slippage we send, so both agree and the max
+  // still guards against a looser-than-requested upstream minimum.
+  const minimum =
+    "minAmountsOut" in response
+      ? configuredMinimum
+      : quotedMinimumValue > configuredMinimum
+        ? quotedMinimumValue
+        : configuredMinimum;
 
   if (minimum <= 0n || minimum > expected) {
     failResponse("Enso intent returned an invalid minimum output");
