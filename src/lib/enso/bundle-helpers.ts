@@ -6,8 +6,12 @@ import type {
 import { WETH_ADDRESS } from "@/config/addresses";
 import { TOKENS } from "@/config/vaults";
 import { formatTokenAmount } from "@/lib/utils";
-import { assertSafeSlippageBps } from "@/lib/enso-swap-protection";
-import { estimateRouteOutput, fetchRestrictedDynamicInputEstimate } from "./api";
+import { applySlippageBps, assertSafeSlippageBps } from "@/lib/enso-swap-protection";
+import {
+  estimateRouteOutput,
+  fetchDynamicInputEstimate,
+  fetchRestrictedDynamicInputEstimate,
+} from "./api";
 import {
   ETH_ADDRESS,
   HYBRID_EXTRA_BUFFER_BPS,
@@ -104,8 +108,7 @@ export async function quoteRestrictedFinalLeg(params: {
 }): Promise<string> {
   const unrestricted = BigInt(params.unrestrictedEstimate);
   if (unrestricted <= 0n) return "0";
-  const tolerance = dynamicRouteFloorToleranceBps(params.slippage);
-  const floor = (unrestricted * (10_000n - tolerance)) / 10_000n;
+  let restricted: bigint | null = null;
   try {
     const quote = await fetchRestrictedDynamicInputEstimate({
       fromAddress: params.fromAddress,
@@ -114,22 +117,73 @@ export async function quoteRestrictedFinalLeg(params: {
       amountIn: params.amountIn,
       slippage: params.slippage ?? "100",
     });
-    const restricted = BigInt(quote.amountOut);
-    if (restricted > 0n) {
-      const reported = restricted < unrestricted ? restricted : unrestricted;
-      // The route's own minimum is the floor below. A restricted quote under it means the bundle is
-      // certain to revert on-chain, so fail the build and let the caller re-quote instead of asking
-      // the user to pay gas for a transaction that cannot succeed.
-      if (reported < floor) {
-        throw new QuoteBelowFloorError(reported, floor, tolerance);
-      }
-      return reported.toString();
-    }
-  } catch (error) {
-    if (error instanceof QuoteBelowFloorError) throw error;
+    const raw = BigInt(quote.amountOut);
+    if (raw > 0n) restricted = raw;
+  } catch {
     // fall through to the discounted estimate
   }
-  return floor.toString();
+  return reportRestrictedOutput(restricted, unrestricted, params.slippage).toString();
+}
+
+/**
+ * The standalone estimate and the restricted quote for one final leg, fetched together (they depend on
+ * the same inputs, so running them in sequence only adds latency). `standaloneOut` is what the route
+ * floor is based on; `reportedOut` is what the executed route is expected to fill.
+ */
+export async function quoteDynamicFinalLeg(params: {
+  fromAddress: string;
+  tokenIn: string;
+  tokenOut: string;
+  amountIn: string;
+  slippage?: string;
+}): Promise<{ standaloneOut: bigint; reportedOut: bigint }> {
+  const [standaloneResult, restrictedResult] = await Promise.allSettled([
+    fetchDynamicInputEstimate({
+      fromAddress: params.fromAddress,
+      tokenIn: params.tokenIn,
+      tokenOut: params.tokenOut,
+      amountIn: params.amountIn,
+      slippage: params.slippage ?? "100",
+    }),
+    fetchRestrictedDynamicInputEstimate({
+      fromAddress: params.fromAddress,
+      tokenIn: params.tokenIn,
+      tokenOut: params.tokenOut,
+      amountIn: params.amountIn,
+      slippage: params.slippage ?? "100",
+    }),
+  ]);
+  if (standaloneResult.status === "rejected") throw standaloneResult.reason;
+  const standaloneOut = BigInt(standaloneResult.value.amountOut);
+  if (standaloneOut <= 0n) return { standaloneOut, reportedOut: 0n };
+  let restricted: bigint | null = null;
+  if (restrictedResult.status === "fulfilled") {
+    try {
+      const raw = BigInt(restrictedResult.value.amountOut);
+      if (raw > 0n) restricted = raw;
+    } catch {
+      // treat an unparseable quote as unavailable
+    }
+  }
+  return { standaloneOut, reportedOut: reportRestrictedOutput(restricted, standaloneOut, params.slippage) };
+}
+
+/**
+ * The reported output for a restricted leg: the restricted quote capped at the standalone estimate, or
+ * the standalone estimate less the floor tolerance when the quote is unavailable. Throws when the
+ * restricted quote lands under the floor: that route can only revert on-chain.
+ */
+function reportRestrictedOutput(
+  restricted: bigint | null,
+  standaloneOut: bigint,
+  slippage?: string,
+): bigint {
+  const tolerance = dynamicRouteFloorToleranceBps(slippage);
+  const floor = (standaloneOut * (10_000n - tolerance)) / 10_000n;
+  if (restricted === null) return floor;
+  const reported = restricted < standaloneOut ? restricted : standaloneOut;
+  if (reported < floor) throw new QuoteBelowFloorError(reported, floor, tolerance);
+  return reported;
 }
 
 /**
@@ -197,9 +251,7 @@ export const CURVE_ROUTER = "0x99a58482BD75cbab83b27EC03CA68fF489b5788f";
  * @returns Conservative amount as string that's safe to use after slippage
  */
 export function applySlippageBuffer(estimatedAmount: bigint, slippageBps: number): string {
-  // Apply same formula as calculateMinDy: amount * (10000 - slippage) / 10000
-  const conservativeAmount = (estimatedAmount * BigInt(10000 - slippageBps)) / BigInt(10000);
-  return conservativeAmount.toString();
+  return applySlippageBps(estimatedAmount, slippageBps).toString();
 }
 
 export function getBufferedSlippageBps(slippageBps: number): number {

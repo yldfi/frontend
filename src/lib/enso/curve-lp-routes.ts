@@ -11,7 +11,6 @@ import { fetchEnsoIntent } from "@/lib/enso-intents";
 import {
   estimateRouteOutput,
   fetchBundle,
-  fetchDynamicInputEstimate,
 } from "./api";
 import {
   appendDynamicRouteFloor,
@@ -22,7 +21,7 @@ import {
   rawApproveCallAction,
   rawCallConsumingInput,
   type BundleAmountRef,
-  quoteRestrictedFinalLeg,
+  quoteDynamicFinalLeg,
 } from "./bundle-helpers";
 import { ENSO_SHORTCUTS, ETH_ADDRESS, isNativeETH } from "./constants";
 import {
@@ -1063,26 +1062,17 @@ export async function fetchCurveLpZapOutRoute(params: {
     });
     finalProtocol = "Curve";
   } else {
-    const standalone = await fetchDynamicInputEstimate({
+    // Report what the executed (restricted-aggregator) route is expected to fill; the floor below stays on
+    // the standalone estimate. Both quotes depend on the same inputs, so they are fetched together.
+    const finalLegQuote = await quoteDynamicFinalLeg({
       fromAddress: params.fromAddress,
       tokenIn: heavyCoin,
       tokenOut: isNativeETH(params.outputToken) ? WETH_ADDRESS : params.outputToken,
       amountIn: expectedCoinOut.toString(),
       slippage,
     });
-    // Report what the executed (restricted-aggregator) route is expected to fill; the floor below stays on
-    // the standalone estimate.
-    const standaloneOut = BigInt(standalone.amountOut);
-    expectedFinalOut = BigInt(
-      await quoteRestrictedFinalLeg({
-        fromAddress: params.fromAddress,
-        tokenIn: heavyCoin,
-        tokenOut: isNativeETH(params.outputToken) ? WETH_ADDRESS : params.outputToken,
-        amountIn: expectedCoinOut.toString(),
-        unrestrictedEstimate: standalone.amountOut,
-        slippage,
-      }),
-    );
+    const standaloneOut = finalLegQuote.standaloneOut;
+    expectedFinalOut = finalLegQuote.reportedOut;
     finalProtocol = "Enso";
 
     const balIdx = pushAction(actions, {
