@@ -50,8 +50,13 @@ describe("RouteDisplay rendering", () => {
     expect(container.textContent).toContain("4.4%");
     expect(container.textContent).toContain("9,132.0779yscvxCRV");
     expect(container.textContent).toContain("95.6%");
-    expect(container.textContent).toContain("a)");
-    expect(container.textContent).toContain("b)");
+    // Bulleted, nested rows: no lettered labels.
+    expect(container.textContent).not.toContain("a)");
+    expect(container.textContent).not.toContain("b)");
+    expect(container.textContent?.match(/•/g)).toHaveLength(2);
+    // The percentage follows the symbol rather than being pushed to the right edge.
+    expect(container.textContent).toContain("416.8000CRV4.4%");
+    expect(container.textContent).toContain("9,132.0779yscvxCRV95.6%");
     // Both coins keep their real token logos inside the breakdown.
     expect(screen.getAllByAltText("CRV").map((img) => img.getAttribute("src"))).toContain(
       "/tokens/crv.png",

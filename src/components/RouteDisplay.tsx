@@ -528,20 +528,23 @@ function RouteStepRow({
           </div>
         )}
         {step.legs && step.legs.length > 1 && (
-          <ul className="mt-1 space-y-0.5">
+          <ul className="mt-1 pl-3 space-y-0.5">
             {step.legs.map((leg, legIndex) => (
               <li
                 key={`${leg.tokenAddress ?? leg.tokenSymbol}-${legIndex}`}
-                className="flex items-center gap-1.5 text-xs text-[var(--muted-foreground)]"
+                className="flex items-center gap-1.5 text-xs text-[var(--foreground)]"
               >
-                <span className="mono w-3 flex-shrink-0 opacity-60">
-                  {String.fromCharCode(97 + legIndex)})
+                <span
+                  aria-hidden
+                  className="w-2 flex-shrink-0 text-center text-[var(--muted-foreground)] opacity-60"
+                >
+                  •
                 </span>
                 <TokenIcon symbol={leg.tokenSymbol} size={14} />
-                <span className="mono tabular-nums opacity-80">{leg.amount}</span>
-                <span className="truncate opacity-80">{leg.tokenSymbol}</span>
+                <span className="mono tabular-nums">{leg.amount}</span>
+                <span className="truncate">{leg.tokenSymbol}</span>
                 {leg.shareBps !== undefined && (
-                  <span className="ml-auto pl-2 mono tabular-nums opacity-60">
+                  <span className="mono tabular-nums text-[var(--muted-foreground)]">
                     {(leg.shareBps / 100).toFixed(1)}%
                   </span>
                 )}
