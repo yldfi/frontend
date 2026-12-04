@@ -24,13 +24,12 @@ import {
 import { fetchEnsoIntent } from "@/lib/enso-intents";
 import {
   fetchBundle,
-  fetchDynamicInputEstimate,
   fetchQuote,
   rpcWithFallback,
 } from "./api";
 import {
   appendDynamicRouteFloor,
-  quoteRestrictedFinalLeg,
+  quoteDynamicFinalLeg,
   appendETHUnwrapIfNeeded,
   buildRouteMetadataFromSteps,
   createRouteStep,
@@ -174,21 +173,15 @@ export async function fetchAnyFromUCvxRoute(params: {
   } else {
     // Standalone estimate of the CVX leg (unrestricted aggregators): the floor
     // below, and the ETH output figure. Execution routes to WETH for ETH.
-    cvxLegEstimate = (await fetchDynamicInputEstimate({
+    const cvxLegQuote = await quoteDynamicFinalLeg({
       fromAddress: params.fromAddress,
       tokenIn: TOKENS.CVX,
       tokenOut: isNativeETH(params.outputToken) ? WETH_ADDRESS : params.outputToken,
       amountIn: expectedCvx.toString(),
-      slippage: params.slippage ?? "100",
-    })).amountOut;
-    finalLegExpected = await quoteRestrictedFinalLeg({
-      fromAddress: params.fromAddress,
-      tokenIn: TOKENS.CVX,
-      tokenOut: isNativeETH(params.outputToken) ? WETH_ADDRESS : params.outputToken,
-      amountIn: expectedCvx.toString(),
-      unrestrictedEstimate: cvxLegEstimate,
       slippage: params.slippage,
     });
+    cvxLegEstimate = cvxLegQuote.standaloneOut.toString();
+    finalLegExpected = cvxLegQuote.reportedOut.toString();
     actions.push({
       protocol: "enso",
       action: "route",
@@ -454,24 +447,17 @@ export async function fetchAnyFromUCrvRoute(params: {
   let expectedOutput = "0";
   let reportedOutput = "0";
   if (!sameAsOutput) {
-    const dynamicQuote = await fetchDynamicInputEstimate({
-      fromAddress: params.fromAddress,
-      tokenIn: LLAMA_AIRFORCE.UCRV_UNDERLYING,
-      // Execution routes to WETH and unwraps, so quote that leg for ETH outputs.
-      tokenOut: isNativeETH(params.outputToken) ? WETH_ADDRESS : params.outputToken,
-      amountIn: expectedCvxCrv,
-      slippage: params.slippage ?? "100",
-    });
-    expectedOutput = dynamicQuote.amountOut;
-    // Report what the executed (restricted-aggregator) route is expected to fill; the floor stays on the estimate.
-    reportedOutput = await quoteRestrictedFinalLeg({
+    // Execution routes to WETH and unwraps, so quote that leg for ETH outputs. The standalone estimate
+    // (the floor's basis) and the restricted quote (what executes) are fetched together.
+    const finalLegQuote = await quoteDynamicFinalLeg({
       fromAddress: params.fromAddress,
       tokenIn: LLAMA_AIRFORCE.UCRV_UNDERLYING,
       tokenOut: isNativeETH(params.outputToken) ? WETH_ADDRESS : params.outputToken,
       amountIn: expectedCvxCrv,
-      unrestrictedEstimate: dynamicQuote.amountOut,
       slippage: params.slippage,
     });
+    expectedOutput = finalLegQuote.standaloneOut.toString();
+    reportedOutput = finalLegQuote.reportedOut.toString();
     actions.push({
       protocol: "enso",
       action: "balance",
@@ -581,23 +567,15 @@ export async function fetchAnyFromBeefyRoute(params: {
   if (!sameAsOutput) {
     // Execution routes to WETH and unwraps (appendETHUnwrapIfNeeded), so quote that leg: a native-ETH
     // quote can pick a different, worse route and understated ETH exits by ~40%.
-    const dynamicQuote = await fetchDynamicInputEstimate({
+    const finalLegQuote = await quoteDynamicFinalLeg({
       fromAddress: params.fromAddress,
       tokenIn: params.beefyVaultUnderlying,
       tokenOut: isNativeETH(params.outputToken) ? WETH_ADDRESS : params.outputToken,
       amountIn: expectedUnderlying,
-      slippage: params.slippage ?? "100",
-    });
-    expectedOutput = dynamicQuote.amountOut;
-    // Report what the executed (restricted-aggregator) route is expected to fill; the floor stays on the estimate.
-    reportedOutput = await quoteRestrictedFinalLeg({
-      fromAddress: params.fromAddress,
-      tokenIn: params.beefyVaultUnderlying,
-      tokenOut: isNativeETH(params.outputToken) ? WETH_ADDRESS : params.outputToken,
-      amountIn: expectedUnderlying,
-      unrestrictedEstimate: dynamicQuote.amountOut,
       slippage: params.slippage,
     });
+    expectedOutput = finalLegQuote.standaloneOut.toString();
+    reportedOutput = finalLegQuote.reportedOut.toString();
     actions.push({
       protocol: "enso",
       action: "balance",
@@ -1833,26 +1811,17 @@ export async function fetchYldVaultToExternalVaultRoute(params: {
   } else if (!sameUnderlying) {
     // Quote for display/preview only. Execution uses the runtime intermediate
     // balance through Enso's native dynamic route action.
-    const dynamicQuote = await fetchDynamicInputEstimate({
+    // The target vault's shares (and the enforced minimum) follow what the executed restricted route fills;
+    // the route floor below stays on the standalone estimate. Both quotes are fetched together.
+    const finalLegQuote = await quoteDynamicFinalLeg({
       fromAddress: params.fromAddress,
       tokenIn: intermediateToken,
       tokenOut: params.targetUnderlying,
       amountIn: estimatedIntermediate.toString(),
-      slippage: params.slippage ?? "100",
+      slippage: params.slippage,
     });
-    // The target vault's shares (and the enforced minimum) follow what the executed restricted route fills;
-    // the route floor below stays on the standalone estimate.
-    standaloneTargetUnderlying = BigInt(dynamicQuote.amountOut);
-    totalExpectedTargetUnderlying = BigInt(
-      await quoteRestrictedFinalLeg({
-        fromAddress: params.fromAddress,
-        tokenIn: intermediateToken,
-        tokenOut: params.targetUnderlying,
-        amountIn: estimatedIntermediate.toString(),
-        unrestrictedEstimate: dynamicQuote.amountOut,
-        slippage: params.slippage,
-      }),
-    );
+    standaloneTargetUnderlying = finalLegQuote.standaloneOut;
+    totalExpectedTargetUnderlying = finalLegQuote.reportedOut;
     actions.push({
       protocol: "enso",
       action: "balance",

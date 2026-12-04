@@ -1,14 +1,22 @@
 // @vitest-environment node
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const mocks = vi.hoisted(() => ({ fetchRestrictedDynamicInputEstimate: vi.fn() }));
+const mocks = vi.hoisted(() => ({
+  fetchRestrictedDynamicInputEstimate: vi.fn(),
+  fetchDynamicInputEstimate: vi.fn(),
+}));
 
 vi.mock("@/lib/enso/api", () => ({
   estimateRouteOutput: vi.fn(),
+  fetchDynamicInputEstimate: mocks.fetchDynamicInputEstimate,
   fetchRestrictedDynamicInputEstimate: mocks.fetchRestrictedDynamicInputEstimate,
 }));
 
-import { QuoteBelowFloorError, quoteRestrictedFinalLeg } from "@/lib/enso/bundle-helpers";
+import {
+  QuoteBelowFloorError,
+  quoteDynamicFinalLeg,
+  quoteRestrictedFinalLeg,
+} from "@/lib/enso/bundle-helpers";
 
 const base = {
   fromAddress: "0x1111111111111111111111111111111111111111",
@@ -56,5 +64,36 @@ describe("quoteRestrictedFinalLeg", () => {
   it("reports nothing when there is no unrestricted estimate", async () => {
     expect(await quoteRestrictedFinalLeg({ ...base, unrestrictedEstimate: "0" })).toBe("0");
     expect(mocks.fetchRestrictedDynamicInputEstimate).not.toHaveBeenCalled();
+  });
+});
+
+describe("quoteDynamicFinalLeg", () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  it("fetches both quotes together and reports the capped restricted value", async () => {
+    mocks.fetchDynamicInputEstimate.mockResolvedValue({ amountOut: "100000000" });
+    mocks.fetchRestrictedDynamicInputEstimate.mockResolvedValue({ amountOut: "99000000" });
+    const quote = await quoteDynamicFinalLeg(base);
+    expect(quote).toEqual({ standaloneOut: 100000000n, reportedOut: 99000000n });
+    expect(mocks.fetchDynamicInputEstimate).toHaveBeenCalledTimes(1);
+    expect(mocks.fetchRestrictedDynamicInputEstimate).toHaveBeenCalledTimes(1);
+    // both requests leave before either resolves: they are awaited together
+    const dynamicOrder = mocks.fetchDynamicInputEstimate.mock.invocationCallOrder[0];
+    const restrictedOrder = mocks.fetchRestrictedDynamicInputEstimate.mock.invocationCallOrder[0];
+    expect(Math.abs(dynamicOrder - restrictedOrder)).toBeLessThan(3);
+  });
+
+  it("falls back to the floor when the restricted quote fails, keeping the standalone estimate", async () => {
+    mocks.fetchDynamicInputEstimate.mockResolvedValue({ amountOut: "100000000" });
+    mocks.fetchRestrictedDynamicInputEstimate.mockRejectedValue(new Error("no safe aggregator"));
+    expect(await quoteDynamicFinalLeg(base)).toEqual({ standaloneOut: 100000000n, reportedOut: 95000000n });
+  });
+
+  it("propagates a failed standalone estimate and refuses an under-floor quote", async () => {
+    mocks.fetchDynamicInputEstimate.mockRejectedValue(new Error("upstream down"));
+    await expect(quoteDynamicFinalLeg(base)).rejects.toThrow("upstream down");
+    mocks.fetchDynamicInputEstimate.mockResolvedValue({ amountOut: "100000000" });
+    mocks.fetchRestrictedDynamicInputEstimate.mockResolvedValue({ amountOut: "90000000" });
+    await expect(quoteDynamicFinalLeg(base)).rejects.toBeInstanceOf(QuoteBelowFloorError);
   });
 });

@@ -15,12 +15,11 @@ import { fetchEnsoIntent } from "@/lib/enso-intents";
 import {
   estimateRouteOutput,
   fetchBundle,
-  fetchDynamicInputEstimate,
   rpcWithFallback,
 } from "./api";
 import {
   appendDynamicRouteFloor,
-  quoteRestrictedFinalLeg,
+  quoteDynamicFinalLeg,
   appendETHUnwrapIfNeeded,
   applySlippageBuffer,
   estimateRequiredRouteOutput,
@@ -1134,21 +1133,15 @@ export async function fetchAnyFromLpxCvxRoute(params: {
   } else {
     // Standalone estimate of the CVX leg (unrestricted aggregators): the floor
     // below, and the ETH output figure. Execution routes to WETH for ETH.
-    cvxLegEstimate = (await fetchDynamicInputEstimate({
+    const cvxLegQuote = await quoteDynamicFinalLeg({
       fromAddress: params.fromAddress,
       tokenIn: TOKENS.CVX,
       tokenOut: isNativeETH(params.outputToken) ? WETH_ADDRESS : params.outputToken,
       amountIn: expectedCvx.toString(),
-      slippage: params.slippage ?? "100",
-    })).amountOut;
-    finalLegExpected = await quoteRestrictedFinalLeg({
-      fromAddress: params.fromAddress,
-      tokenIn: TOKENS.CVX,
-      tokenOut: isNativeETH(params.outputToken) ? WETH_ADDRESS : params.outputToken,
-      amountIn: expectedCvx.toString(),
-      unrestrictedEstimate: cvxLegEstimate,
       slippage: params.slippage,
     });
+    cvxLegEstimate = cvxLegQuote.standaloneOut.toString();
+    finalLegExpected = cvxLegQuote.reportedOut.toString();
     actions.push({
       protocol: "enso",
       action: "route",
@@ -1313,21 +1306,15 @@ export async function fetchAnyFromPxCvxRoute(params: {
   } else {
     // Standalone estimate of the CVX leg (unrestricted aggregators): the floor
     // below, and the ETH output figure. Execution routes to WETH for ETH.
-    cvxLegEstimate = (await fetchDynamicInputEstimate({
+    const cvxLegQuote = await quoteDynamicFinalLeg({
       fromAddress: params.fromAddress,
       tokenIn: TOKENS.CVX,
       tokenOut: isNativeETH(params.outputToken) ? WETH_ADDRESS : params.outputToken,
       amountIn: expectedCvx.toString(),
-      slippage: params.slippage ?? "100",
-    })).amountOut;
-    finalLegExpected = await quoteRestrictedFinalLeg({
-      fromAddress: params.fromAddress,
-      tokenIn: TOKENS.CVX,
-      tokenOut: isNativeETH(params.outputToken) ? WETH_ADDRESS : params.outputToken,
-      amountIn: expectedCvx.toString(),
-      unrestrictedEstimate: cvxLegEstimate,
       slippage: params.slippage,
     });
+    cvxLegEstimate = cvxLegQuote.standaloneOut.toString();
+    finalLegExpected = cvxLegQuote.reportedOut.toString();
     actions.push({
       protocol: "enso",
       action: "route",

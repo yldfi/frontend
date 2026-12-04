@@ -1,16 +1,10 @@
 import type { PublicClient } from "viem";
+import { requiresZeroFirstApproval as coreRequiresZeroFirstApproval } from "@yldfi/enso-core";
 import { ERC20_APPROVAL_ABI } from "@/lib/abis";
 
-const CRV_ADDRESS = "0xD533a949740bb3306d119CC777fa900bA034cd52";
-const USDT_ADDRESS = "0xdAC17F958D2ee523a2206206994597C13D831ec7";
-
-const ZERO_FIRST_APPROVAL_TOKENS = new Set([
-  CRV_ADDRESS.toLowerCase(),
-  USDT_ADDRESS.toLowerCase(),
-]);
-
+/** Tokens that revert on a non-zero -> non-zero allowance change (USDT, CRV); the list lives in enso-core. */
 export function requiresZeroFirstApproval(token: string | undefined): boolean {
-  return !!token && ZERO_FIRST_APPROVAL_TOKENS.has(token.toLowerCase());
+  return !!token && coreRequiresZeroFirstApproval(token);
 }
 
 export async function shouldResetApprovalToZeroFirst(params: {
