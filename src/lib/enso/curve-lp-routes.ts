@@ -21,6 +21,7 @@ import {
   rawApproveCallAction,
   rawCallConsumingInput,
   type BundleAmountRef,
+  type RouteTraceLeg,
   quoteDynamicFinalLeg,
 } from "./bundle-helpers";
 import { ENSO_SHORTCUTS, ETH_ADDRESS, isNativeETH } from "./constants";
@@ -432,6 +433,46 @@ function appendGenericBalancedAddLiquidity(params: {
 }
 
 /**
+ * Mirrors the on-chain scarce-side cap in `appendGenericBalancedAddLiquidity` so a
+ * displayed split matches the amounts `add_liquidity` actually receives.
+ */
+function capGenericDepositAmounts(
+  poolState: CurveTwoCoinPoolState,
+  amounts: [bigint, bigint],
+): [bigint, bigint] {
+  const [bal0, bal1] = poolState.balances;
+  if (bal0 <= 0n || bal1 <= 0n) return amounts;
+  if (heavierPoolCoinIndex(poolState) === 1) {
+    const cap0 = (amounts[1] * bal0) / bal1;
+    return [amounts[0] < cap0 ? amounts[0] : cap0, amounts[1]];
+  }
+  const cap1 = (amounts[0] * bal1) / bal0;
+  return [amounts[0], amounts[1] < cap1 ? amounts[1] : cap1];
+}
+
+/** Per-coin breakdown for a balanced add_liquidity step, as pool-ratio shares. */
+function genericDepositLegs(
+  target: VerifiedCurveLpTarget,
+  poolState: CurveTwoCoinPoolState,
+  amounts: [bigint, bigint],
+): RouteTraceLeg[] | undefined {
+  const [coin0, coin1] = target.coins;
+  const [dep0, dep1] = capGenericDepositAmounts(poolState, amounts);
+  if (dep0 <= 0n || dep1 <= 0n) return undefined;
+  const rate0 = poolState.rates[0] > 0n ? poolState.rates[0] : CURVE_SCALE;
+  const rate1 = poolState.rates[1] > 0n ? poolState.rates[1] : CURVE_SCALE;
+  const value0 = (dep0 * rate0) / CURVE_SCALE;
+  const value1 = (dep1 * rate1) / CURVE_SCALE;
+  const total = value0 + value1;
+  if (total <= 0n) return undefined;
+  const share0 = Number((value0 * 10_000n) / total);
+  return [
+    { tokenAddress: coin0, amount: dep0, shareBps: share0 },
+    { tokenAddress: coin1, amount: dep1, shareBps: 10_000 - share0 },
+  ];
+}
+
+/**
  * Generalized balanced Zap In for any canonical 2-coin Curve StableSwap (NG or Legacy)
  * LP token or its Curve Gauge / Stake DAO / Convex / Yearn V2 wrappers.
  *
@@ -542,6 +583,7 @@ export async function fetchCurveLpZapInRoute(params: {
     let keepAmt = amountInBig;
     let sellAmt = 0n;
     let balancedLp = 0n;
+    let balancedAmounts: [bigint, bigint] | null = null;
 
     if (fullOtherOut > 0n) {
       const coin1PerCoin0Scaled =
@@ -558,6 +600,7 @@ export async function fetchCurveLpZapInRoute(params: {
         );
         const balAmounts: [bigint, bigint] =
           inputCoinIdx === 0 ? [keepAmt, legOtherOut] : [legOtherOut, keepAmt];
+        balancedAmounts = balAmounts;
         balancedLp = await quoteCurveAddLiquidity(target.pool, variant, balAmounts);
         if (balancedLp <= 0n) swapQuoteFailed = true;
         if (balancedLp > 0n) {
@@ -677,6 +720,10 @@ export async function fetchCurveLpZapInRoute(params: {
               ? `balanced ${sym0} + ${sym1}`
               : `to ${sym0}/${sym1} pool`,
           protocol: "Curve",
+          legs:
+            keepAmt > 0n && balancedAmounts
+              ? genericDepositLegs(target, poolState, balancedAmounts)
+              : undefined,
         }),
       );
       appendWrapGenericLpToTarget(actions, target, lpRef, params.fromAddress);
@@ -860,6 +907,7 @@ export async function fetchCurveLpZapInRoute(params: {
           action: "Add Liquidity",
           description: `balanced ${sym0} + ${sym1}`,
           protocol: "Curve",
+          legs: genericDepositLegs(target, poolState, [leg0Out, leg1Out]),
         }),
       );
       appendWrapGenericLpToTarget(actions, target, lpRef, params.fromAddress);

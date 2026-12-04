@@ -487,7 +487,7 @@ describe("generalized Curve LP route builders", () => {
       .mockResolvedValueOnce(900n * CURVE_SCALE)
       .mockResolvedValueOnce(1_000n * CURVE_SCALE);
 
-    await fetchCurveLpZapInRoute({
+    const res = await fetchCurveLpZapInRoute({
       fromAddress: TEST_USER,
       inputToken: USDT,
       outputToken: CRVUSD_USDT_POOL,
@@ -519,6 +519,20 @@ describe("generalized Curve LP route builders", () => {
           a.args.receiver === TEST_USER,
       ),
     ).toBe(true);
+
+    // The balanced step carries the per-coin deposit split for the route display.
+    const addStep = res.routeInfo.steps.find((step) => step.action === "Add Liquidity")!;
+    expect(addStep.legs).toHaveLength(2);
+    expect(addStep.legs!.map((leg) => leg.tokenAddress?.toLowerCase())).toEqual([
+      USDT.toLowerCase(),
+      CRVUSD.toLowerCase(),
+    ]);
+    const [usdtLeg, crvUsdLeg] = addStep.legs!;
+    expect(BigInt(usdtLeg.rawAmount!)).toBeGreaterThan(0n);
+    expect(BigInt(crvUsdLeg.rawAmount!)).toBeGreaterThan(0n);
+    expect(usdtLeg.shareBps! + crvUsdLeg.shareBps!).toBe(10_000);
+    // USDT is the scarce side of this pool, so it is the smaller share of the deposit.
+    expect(usdtLeg.shareBps!).toBeLessThan(crvUsdLeg.shareBps!);
   });
 
   describe("single-sided entry with verified pool maths", () => {

@@ -144,6 +144,33 @@ describe("RouteDisplay rendering", () => {
     expect(onRetry).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps the last route visible and explains a failed re-quote", () => {
+    const onRetry = vi.fn();
+    const { container } = render(
+      <RouteDisplay
+        routeInfo={{
+          steps: [
+            {
+              tokenSymbol: "yscvxCRV",
+              amount: "10,000.0000",
+              action: "Swap",
+              description: "for CRV",
+              protocol: "Maverick",
+            },
+          ],
+        }}
+        errorMessage="No route available - insufficient liquidity"
+        onRetry={onRetry}
+      />,
+    );
+
+    expect(container.textContent).toContain("10,000.0000yscvxCRV");
+    expect(container.textContent).toContain("Quote failed — showing the last route.");
+    expect(container.textContent).toContain("No route available - insufficient liquidity");
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(onRetry).toHaveBeenCalledTimes(1);
+  });
+
   it("prefers the loading skeleton over the error while a quote is in flight", () => {
     render(<RouteDisplay inputSymbol="CVX" outputSymbol="ysCVX" isLoading errorMessage="No route available right now." />);
 
