@@ -20,6 +20,3 @@ auditConfig:
     # zod 4 copies are overridden to ^4.6.7, so the advisory only matches on its
     # semver range (<4.6.6 sorts above 3.x).
     - GHSA-mrhx-c7xc-m3w5
-    # braces <=3.0.3 stack-exhaustion DoS: no fixed release exists yet. Only
-    # reached via eslint-config-next > fast-glob > micromatch (lint, dev only).
-    - GHSA-vfj7-8cjw-p6xm
