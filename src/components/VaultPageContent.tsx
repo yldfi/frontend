@@ -7,6 +7,7 @@ import { staleSnapshotLabel } from "@/lib/snapshot-age";
 import { useAccount, useBalance, useBlockNumber, useGasPrice, usePublicClient } from "wagmi";
 import { parseUnits, formatUnits, maxUint256 } from "viem";
 import { useConnectModal } from "@rainbow-me/rainbowkit";
+import { AmountInput } from "@/components/AmountInput";
 import { MaxButton } from "@/components/MaxButton";
 import { ArrowUpRight, ExternalLink, Search, Route, RouteOff, Copy, ChevronDown, ChevronRight, Check, X, Clock, ArrowRightLeft, Wallet, Banknote, TrendingUp, Coins } from "lucide-react";
 import { RouteDisplay } from "@/components/RouteDisplay";
@@ -1852,13 +1853,9 @@ export function VaultPageContent({ id }: { id: string }) {
                           </span>
                         </div>
                         <div className="bg-[var(--muted)] border border-[var(--border)] rounded-lg p-3 flex items-center gap-2 focus-within:ring-2 focus-within:ring-[var(--accent)] transition-shadow">
-                          <input
-                            type="text"
-                            inputMode="decimal"
+                          <AmountInput
                             value={amount}
-                            onChange={(e) => setAmount(e.target.value)}
-                            placeholder="0.00"
-                            className="flex-1 min-w-0 bg-transparent mono text-base outline-none ring-0 focus:outline-none focus:ring-0 placeholder:text-[var(--muted-foreground)]/50"
+                            onChange={setAmount}
                           />
                           <span className="mono text-sm font-medium shrink-0">
                             {activeTab === "deposit" ? vault.assetSymbol : vault.symbol}
@@ -2191,15 +2188,11 @@ export function VaultPageContent({ id }: { id: string }) {
                               <span className="text-xs mono text-[var(--muted-foreground)]">{zapInputBalanceNum.toFixed(4)}</span>
                             </div>
                             <div className="bg-[var(--muted)] border border-[var(--border)] rounded-lg p-3 flex items-center gap-2 focus-within:ring-2 focus-within:ring-[var(--accent)] transition-shadow">
-                              <input
-                                type="text"
-                                inputMode="decimal"
+                              <AmountInput
                                 value={zapAmount}
-                                onChange={(e) => setZapAmount(e.target.value)}
-                                placeholder="0.00"
+                                onChange={setZapAmount}
                                 // Zap quotes need a wallet (each is a paid quote built for that address).
                                 disabled={!isConnected}
-                                className="flex-1 min-w-0 bg-transparent mono text-base outline-none ring-0 focus:outline-none focus:ring-0 placeholder:text-[var(--muted-foreground)]/50 disabled:cursor-not-allowed disabled:opacity-50"
                               />
                               <TokenSelector
                                 selectedToken={zapInputToken}
@@ -2247,15 +2240,11 @@ export function VaultPageContent({ id }: { id: string }) {
                               <span className="text-xs mono text-[var(--muted-foreground)]">{vaultBalance.toFixed(4)}</span>
                             </div>
                             <div className="bg-[var(--muted)] border border-[var(--border)] rounded-lg p-3 flex items-center gap-2 focus-within:ring-2 focus-within:ring-[var(--accent)] transition-shadow">
-                              <input
-                                type="text"
-                                inputMode="decimal"
+                              <AmountInput
                                 value={zapAmount}
-                                onChange={(e) => setZapAmount(e.target.value)}
-                                placeholder="0.00"
+                                onChange={setZapAmount}
                                 // Zap quotes need a wallet (each is a paid quote built for that address).
                                 disabled={!isConnected}
-                                className="flex-1 min-w-0 bg-transparent mono text-base outline-none ring-0 focus:outline-none focus:ring-0 placeholder:text-[var(--muted-foreground)]/50 disabled:cursor-not-allowed disabled:opacity-50"
                               />
                               <span className="mono text-sm font-medium shrink-0">{vault.symbol}</span>
                               <MaxButton

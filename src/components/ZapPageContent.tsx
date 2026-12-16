@@ -12,6 +12,7 @@ import { toast } from "sonner";
 import { Header } from "@/components/Header";
 import { Footer } from "@/components/Footer";
 import { TokenSelector } from "@/components/TokenSelector";
+import { AmountInput } from "@/components/AmountInput";
 import { MaxButton } from "@/components/MaxButton";
 import { ApprovalCard } from "@/components/ApprovalCard";
 import { LoadingDots } from "@/components/LoadingDots";
@@ -787,15 +788,11 @@ export function ZapPageContent() {
                     </span>
                   </div>
                   <div className="bg-[var(--muted)] border border-[var(--border)] rounded-lg p-3 flex items-center gap-2 focus-within:ring-2 focus-within:ring-[var(--accent)] transition-shadow">
-                    <input
-                      type="text"
-                      inputMode="decimal"
+                    <AmountInput
                       value={amount}
-                      onChange={(e) => setAmount(e.target.value)}
-                      placeholder="0.00"
+                      onChange={setAmount}
                       // Zap quotes need a wallet (each is a paid quote built for that address).
                       disabled={!isConnected}
-                      className="flex-1 min-w-0 bg-transparent mono text-base outline-none ring-0 focus:outline-none focus:ring-0 placeholder:text-[var(--muted-foreground)]/50 disabled:cursor-not-allowed disabled:opacity-50"
                     />
                     <TokenSelector
                       selectedToken={inputToken}
