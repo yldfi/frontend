@@ -1,5 +1,5 @@
 /* eslint-disable */
-// Runtime types generated with workerd@1.20261207.1 2026-09-02 nodejs_compat
+// Runtime types generated with workerd@1.20261210.1 2026-09-02 nodejs_compat
 // Begin runtime types
 /*! *****************************************************************************
 Copyright (c) Cloudflare. All rights reserved.
@@ -225,8 +225,6 @@ declare namespace WebAssembly {
 interface ServiceWorkerGlobalScope extends WorkerGlobalScope {
     DOMException: typeof DOMException;
     WorkerGlobalScope: typeof WorkerGlobalScope;
-    btoa(data: string): string;
-    atob(data: string): string;
     setTimeout(callback: (...args: any[]) => void, msDelay?: number): number;
     setTimeout<Args extends any[]>(callback: (...args: Args) => void, msDelay?: number, ...args: Args): number;
     clearTimeout(timeoutId: number | null): void;
@@ -236,7 +234,6 @@ interface ServiceWorkerGlobalScope extends WorkerGlobalScope {
     queueMicrotask(task: Function): void;
     reportError(error: any): void;
     fetch(input: RequestInfo | URL, init?: RequestInit<RequestInitCfProperties>): Promise<Response>;
-    self: ServiceWorkerGlobalScope;
     crypto: Crypto;
     caches: CacheStorage;
     scheduler: Scheduler;
@@ -301,6 +298,7 @@ interface ServiceWorkerGlobalScope extends WorkerGlobalScope {
     MessageChannel: typeof MessageChannel;
     MessagePort: typeof MessagePort;
     EventSource: typeof EventSource;
+    self: ServiceWorkerGlobalScope;
 }
 declare function addEventListener<Type extends keyof WorkerGlobalScopeEventMap>(type: Type, handler: EventListenerOrEventListenerObject<WorkerGlobalScopeEventMap[Type]>, options?: EventTargetAddEventListenerOptions | boolean): void;
 declare function removeEventListener<Type extends keyof WorkerGlobalScopeEventMap>(type: Type, handler: EventListenerOrEventListenerObject<WorkerGlobalScopeEventMap[Type]>, options?: EventTargetEventListenerOptions | boolean): void;
@@ -310,10 +308,6 @@ declare function removeEventListener<Type extends keyof WorkerGlobalScopeEventMa
  * [MDN Reference](https://developer.mozilla.org/docs/Web/API/EventTarget/dispatchEvent)
  */
 declare function dispatchEvent(event: WorkerGlobalScopeEventMap[keyof WorkerGlobalScopeEventMap]): boolean;
-/* [MDN Reference](https://developer.mozilla.org/docs/Web/API/Window/btoa) */
-declare function btoa(data: string): string;
-/* [MDN Reference](https://developer.mozilla.org/docs/Web/API/Window/atob) */
-declare function atob(data: string): string;
 /* [MDN Reference](https://developer.mozilla.org/docs/Web/API/Window/setTimeout) */
 declare function setTimeout(callback: (...args: any[]) => void, msDelay?: number): number;
 /* [MDN Reference](https://developer.mozilla.org/docs/Web/API/Window/setTimeout) */
@@ -332,7 +326,6 @@ declare function queueMicrotask(task: Function): void;
 declare function reportError(error: any): void;
 /* [MDN Reference](https://developer.mozilla.org/docs/Web/API/Window/fetch) */
 declare function fetch(input: RequestInfo | URL, init?: RequestInit<RequestInitCfProperties>): Promise<Response>;
-declare const self: ServiceWorkerGlobalScope;
 /**
 * The Web Crypto API provides a set of low-level functions for common cryptographic tasks.
 * The Workers runtime implements the full surface of this API, but with some differences in
@@ -360,6 +353,7 @@ declare const performance: Performance;
 declare const Cloudflare: Cloudflare;
 declare const origin: string;
 declare const navigator: Navigator;
+declare const self: ServiceWorkerGlobalScope;
 interface TestController {
 }
 interface ExecutionContext<Props = unknown> {
@@ -11316,6 +11310,14 @@ interface Artifacts {
      */
     delete(name: string): Promise<boolean>;
 }
+interface ServiceWorkerGlobalScope {
+    btoa(data: string): string;
+    atob(data: string): string;
+}
+/* [MDN Reference](https://developer.mozilla.org/docs/Web/API/Window/btoa) */
+declare function btoa(data: string): string;
+/* [MDN Reference](https://developer.mozilla.org/docs/Web/API/Window/atob) */
+declare function atob(data: string): string;
 /**
  * @deprecated Use the standalone AI Search Workers binding instead.
  * See https://developers.cloudflare.com/ai-search/usage/workers-binding/
